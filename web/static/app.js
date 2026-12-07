@@ -54,6 +54,8 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
     $(`#tab-${btn.dataset.tab}`).classList.add("active");
     if (btn.dataset.tab === "bank") {
       loadBankCourses().then(loadBankQuestions);
+    } else if (btn.dataset.tab === "homework") {
+      initHomeworkTab();
     }
   });
 });
@@ -87,6 +89,9 @@ function closeModalById(id) {
       clearInterval(logPollTimer);
       logPollTimer = null;
     }
+  } else if (id === "hw-draft-modal") {
+    hwDraftContext = null;
+    hwDraftData = null;
   } else if (id === "portal-modal") {
     activePortalInstanceId = null;
     portalCoursesList = [];
@@ -437,6 +442,7 @@ $("#threshold-form").addEventListener("submit", async (e) => {
 async function loadAiApis() {
   const { data } = await apiFetch("/api/ai-apis");
   cachedApiItems = data.items || [];
+  populateHwApiSelect();
   const box = $("#api-list");
   if (!cachedApiItems.length) {
     box.innerHTML = `<div class="card" style="grid-column: 1 / -1;"><div class="empty-hint">暂无 AI API 配置，点击右上角「+ 添加 API」</div></div>`;
@@ -2005,6 +2011,613 @@ $("#bank-search").addEventListener("input", loadBankQuestions);
 if ($("#bank-source-filter")) {
   $("#bank-source-filter").addEventListener("change", loadBankQuestions);
 }
+
+// ---------------- Course Standalone Homework (Draft & Live Review) ----------------
+let hwActiveSessionId = "";
+let hwCoursesList = [];
+let hwActiveCourse = null;
+let hwWorksList = [];
+let hwSelectedMap = {};
+let hwQueuePollTimer = null;
+let hwDraftContext = null;
+let hwDraftData = null;
+let hwDraftFilter = "all";
+
+function renderSafeStemHtml(raw) {
+  const parts = String(raw ?? "").split(/(<img\s+src="https?:\/\/[^"]+">)/gi);
+  return parts
+    .map((p) => {
+      const m = p.match(/^<img\s+src="(https?:\/\/[^"]+)">$/i);
+      if (m) {
+        return `<img class="hw-q-img" referrerpolicy="no-referrer" src="${escapeHtml(m[1])}" alt="题目图片" />`;
+      }
+      return escapeHtml(p);
+    })
+    .join("");
+}
+
+function populateHwApiSelect() {
+  const sel = $("#hw-api-select");
+  if (!sel) return;
+  const prev = sel.value;
+  if (!cachedApiItems.length) {
+    sel.innerHTML = `<option value="">请先添加 AI API 配置</option>`;
+    return;
+  }
+  const def = cachedApiItems.find((a) => a.is_default) || cachedApiItems[0];
+  sel.innerHTML = cachedApiItems
+    .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${escapeHtml(a.model)})</option>`)
+    .join("");
+  if (prev && cachedApiItems.some((a) => a.id === prev)) {
+    sel.value = prev;
+  } else if (def) {
+    sel.value = def.id;
+  }
+}
+
+function updateHwSelectedUi() {
+  const count = Object.keys(hwSelectedMap).length;
+  const mode = $("#hw-mode-select") ? $("#hw-mode-select").value : "draft";
+  $("#hw-selected-chip").textContent = `已选 ${count} 份`;
+  $("#btn-hw-queue-start").textContent =
+    mode === "submit" ? `开始排队提交 (${count})` : `开始排队暂存 (${count})`;
+}
+
+function stopHwQueuePolling() {
+  if (hwQueuePollTimer) {
+    clearInterval(hwQueuePollTimer);
+    hwQueuePollTimer = null;
+  }
+}
+
+async function initHomeworkTab() {
+  populateHwApiSelect();
+  await refreshSessionsList();
+  renderHwSessionChips();
+  if (!hwActiveSessionId && cachedSessions.length) {
+    selectHwSession(cachedSessions[0].id);
+  } else if (hwActiveSessionId) {
+    loadHwQueue();
+  }
+}
+
+function renderHwSessionChips() {
+  const box = $("#hw-session-chips");
+  if (!box) return;
+  if (!cachedSessions.length) {
+    hwActiveSessionId = "";
+    box.innerHTML = `<span class="hint-inline">暂无已保存账号，请先在「任务监控 → + 新建任务」中扫码保存账号</span>`;
+    return;
+  }
+  if (hwActiveSessionId && !cachedSessions.some((s) => s.id === hwActiveSessionId)) {
+    hwActiveSessionId = "";
+  }
+  box.innerHTML = cachedSessions
+    .map((s) => {
+      const active = hwActiveSessionId === s.id ? "active" : "";
+      const text = s.label || (s.uid ? `UID ${s.uid}` : s.id);
+      return `<span class="session-chip ${active}" onclick="selectHwSession('${escapeHtml(s.id)}')">${escapeHtml(text)}</span>`;
+    })
+    .join("");
+}
+
+window.selectHwSession = async (sessionId) => {
+  hwActiveSessionId = sessionId;
+  hwActiveCourse = null;
+  hwWorksList = [];
+  hwSelectedMap = {};
+  updateHwSelectedUi();
+  renderHwSessionChips();
+  $("#hw-course-chips").innerHTML = `<span class="hint-inline">正在拉取该账号课程...</span>`;
+  $("#hw-work-list").innerHTML = `<div class="empty-hint">请选择一门课程查看独立作业</div>`;
+  loadHwQueue();
+  try {
+    const { ok, data } = await apiFetch(`/api/homework/sessions/${encodeURIComponent(sessionId)}/courses`);
+    if (!ok || !data.ok) {
+      $("#hw-course-chips").innerHTML = `<span class="hint-inline">${escapeHtml(data.error || "拉取课程失败")}</span>`;
+      return;
+    }
+    hwCoursesList = data.items || [];
+    renderHwCourseChips();
+  } catch (err) {
+    $("#hw-course-chips").innerHTML = `<span class="hint-inline">拉取课程失败：${escapeHtml(err.message)}</span>`;
+  }
+};
+
+function renderHwCourseChips() {
+  const box = $("#hw-course-chips");
+  const kw = ($("#hw-course-search")?.value || "").trim().toLowerCase();
+  const list = kw
+    ? hwCoursesList.filter((c) => `${c.title} ${c.teacher} ${c.course_id}`.toLowerCase().includes(kw))
+    : hwCoursesList;
+  if (!list.length) {
+    box.innerHTML = `<span class="hint-inline">暂无匹配课程</span>`;
+    return;
+  }
+  box.innerHTML = list
+    .map((c) => {
+      const active = hwActiveCourse && hwActiveCourse.course_id === c.course_id ? "active" : "";
+      return `<span class="session-chip ${active}" onclick="selectHwCourse('${escapeHtml(c.course_id)}')">${escapeHtml(c.title || c.course_id)}</span>`;
+    })
+    .join("");
+}
+
+window.selectHwCourse = async (courseId) => {
+  const course = hwCoursesList.find((c) => c.course_id === courseId);
+  if (!course || !hwActiveSessionId) return;
+  hwActiveCourse = course;
+  renderHwCourseChips();
+  await loadHwCourseWorks();
+};
+
+async function loadHwCourseWorks() {
+  if (!hwActiveSessionId || !hwActiveCourse) return;
+  const c = hwActiveCourse;
+  $("#hw-list-title").textContent = `作业列表 · ${c.title || c.course_id}`;
+  $("#hw-work-list").innerHTML = `<div class="empty-hint">正在从学习通拉取课程作业列表...</div>`;
+  try {
+    const url = `/api/homework/sessions/${encodeURIComponent(hwActiveSessionId)}/courses/${encodeURIComponent(
+      c.course_id
+    )}/list?clazz_id=${encodeURIComponent(c.clazz_id)}&cpi=${encodeURIComponent(c.cpi)}`;
+    const { ok, data } = await apiFetch(url);
+    if (!ok || !data.ok) {
+      $("#hw-work-list").innerHTML = `<div class="empty-hint">${escapeHtml(data.error || "拉取失败")}</div>`;
+      return;
+    }
+    hwWorksList = data.items || [];
+    renderHwWorksList();
+  } catch (err) {
+    $("#hw-work-list").innerHTML = `<div class="empty-hint">拉取失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderHwWorksList() {
+  const box = $("#hw-work-list");
+  if (!hwWorksList.length) {
+    box.innerHTML = `<div class="empty-hint">该课程暂无独立作业</div>`;
+    return;
+  }
+  const statusChip = (w) => {
+    if (w.status_code === "unsubmitted") return `<span class="chip chip-warn">${escapeHtml(w.status_text)}</span>`;
+    if (w.status_code === "completed") return `<span class="chip chip-ok">${escapeHtml(w.status_text)}</span>`;
+    if (w.status_code === "grading") return `<span class="chip chip-info">${escapeHtml(w.status_text)}</span>`;
+    return `<span class="chip chip-neutral">${escapeHtml(w.status_text)}</span>`;
+  };
+  box.innerHTML = hwWorksList
+    .map((w, idx) => {
+      const key = `${hwActiveCourse.course_id}:${w.work_id}`;
+      const checked = Boolean(hwSelectedMap[key]) ? "checked" : "";
+      const draftPill = w.local_draft
+        ? `<span class="chip ${w.local_draft.submitted ? "chip-ok" : "chip-info"}">${
+            w.local_draft.submitted ? "已提交" : "已暂存"
+          } ${w.local_draft.answered_count}/${w.local_draft.total_questions} 题</span>`
+        : "";
+      const nonStd = !w.is_standard_work ? `<span class="chip chip-neutral">移动端活动/非标准试卷</span>` : "";
+      const btnLabel = w.status_code === "unsubmitted" ? "查看暂存答题" : "查看答题情况";
+      return `
+        <div class="hw-work-row">
+          <div class="hw-work-main">
+            <input type="checkbox" class="portal-ch-chk" ${checked} ${
+        w.can_attempt ? "" : "disabled"
+      } onchange="toggleHwSelect(${idx}, this.checked)" />
+            <div class="hw-work-info">
+              <div class="hw-work-title">${escapeHtml(w.title)}</div>
+              <div class="hw-work-meta">
+                ${statusChip(w)}
+                ${draftPill}
+                ${nonStd}
+                ${w.remaining_time ? `<span>${escapeHtml(w.remaining_time)}</span>` : ""}
+              </div>
+            </div>
+          </div>
+          <div class="btn-group">
+            ${
+              w.is_standard_work
+                ? `<button type="button" class="btn btn-outlined btn-sm" onclick="openHwDraftModalByIndex(${idx})">${btnLabel}</button>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+window.toggleHwSelect = (idx, checked) => {
+  const w = hwWorksList[idx];
+  if (!w || !hwActiveCourse) return;
+  const key = `${hwActiveCourse.course_id}:${w.work_id}`;
+  if (checked) {
+    hwSelectedMap[key] = {
+      course_id: hwActiveCourse.course_id,
+      course_title: hwActiveCourse.title || hwActiveCourse.course_id,
+      work_id: w.work_id,
+      title: w.title,
+      task_url: w.task_url,
+    };
+  } else {
+    delete hwSelectedMap[key];
+  }
+  updateHwSelectedUi();
+};
+
+function renderHwQueue(data) {
+  const sumEl = $("#hw-queue-summary");
+  const listEl = $("#hw-queue-list");
+  const stopBtn = $("#btn-hw-queue-stop");
+  const startBtn = $("#btn-hw-queue-start");
+  const status = data?.status || "idle";
+  const running = status === "starting" || status === "running";
+  const items = data?.items || [];
+  const modeWord = data?.mode === "submit" ? "自动提交模式" : "仅暂存草稿模式";
+
+  stopBtn.classList.toggle("hidden", !running);
+  startBtn.disabled = running;
+
+  if (status === "idle" && !items.length) {
+    sumEl.className = "chip chip-neutral";
+    sumEl.textContent = "未开始";
+    listEl.innerHTML = `<div class="empty-hint">勾选上方未交作业，点击「开始排队暂存」自动填好答案并保存到学习通草稿，随后可点击「查看暂存答题」逐题核查</div>`;
+    stopHwQueuePolling();
+    return;
+  }
+
+  const doneCnt = Number(data.done_count || 0);
+  const skipCnt = Number(data.skipped_count || 0);
+  const failCnt = Number(data.failed_count || 0);
+  const total = Number(data.total || items.length);
+
+  if (running) {
+    sumEl.className = "chip chip-info";
+    sumEl.textContent = `${modeWord} · 执行中 ${doneCnt + skipCnt + failCnt}/${total}`;
+    if (!hwQueuePollTimer) {
+      hwQueuePollTimer = setInterval(loadHwQueue, 2000);
+    }
+  } else {
+    stopHwQueuePolling();
+    if (status === "completed") {
+      sumEl.className = failCnt > 0 ? "chip chip-warn" : "chip chip-ok";
+      sumEl.textContent = `${modeWord} · 已完成（成${doneCnt} / 跳${skipCnt} / 败${failCnt}）`;
+    } else {
+      sumEl.className = "chip chip-warn";
+      sumEl.textContent = `已停止（成${doneCnt} / 跳${skipCnt} / 败${failCnt}）`;
+    }
+  }
+
+  const chipMap = {
+    pending: ["chip-neutral", "排队中"],
+    running: ["chip-info", "答题中"],
+    done: ["chip-ok", "已完成"],
+    skipped: ["chip-neutral", "已跳过"],
+    failed: ["chip-danger", "失败"],
+    stopped: ["chip-warn", "已停止"],
+  };
+  listEl.innerHTML = items
+    .map((it, i) => {
+      const [cls, txt] = chipMap[it.status] || ["chip-neutral", it.status || "未知"];
+      return `
+        <div class="portal-remedy-row">
+          <div class="portal-remedy-info">
+            <span class="portal-remedy-name">${escapeHtml(it.title)} <small class="hint-inline">(${escapeHtml(
+        it.course_title || it.course_id
+      )})</small></span>
+            <span class="portal-remedy-msg">${escapeHtml(it.message || "")}</span>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn btn-outlined btn-sm" onclick="openHwDraftFromQueue(${i})">查看暂存答题</button>
+            <span class="chip ${cls}">${txt}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+  listEl._items = items;
+}
+
+async function loadHwQueue() {
+  if (!hwActiveSessionId) return;
+  try {
+    const { ok, data } = await apiFetch(`/api/homework/sessions/${encodeURIComponent(hwActiveSessionId)}/queue`);
+    if (ok && data.ok) {
+      renderHwQueue(data);
+    }
+  } catch (_) {}
+}
+
+window.openHwDraftModalByIndex = (idx) => {
+  const w = hwWorksList[idx];
+  if (!w || !hwActiveSessionId || !hwActiveCourse) return;
+  openHwDraftModal({
+    session_id: hwActiveSessionId,
+    course_id: hwActiveCourse.course_id,
+    work_id: w.work_id,
+    title: w.title,
+    task_url: w.task_url,
+  });
+};
+
+window.openHwDraftFromQueue = (idx) => {
+  const items = $("#hw-queue-list")._items || [];
+  const it = items[idx];
+  if (!it || !hwActiveSessionId) return;
+  openHwDraftModal({
+    session_id: hwActiveSessionId,
+    course_id: it.course_id,
+    work_id: it.work_id,
+    title: it.title,
+    task_url: it.task_url,
+  });
+};
+
+async function openHwDraftModal(ctx) {
+  hwDraftContext = ctx;
+  hwDraftData = null;
+  hwDraftFilter = "all";
+  document.querySelectorAll(".hw-draft-filter").forEach((b) => {
+    const active = b.dataset.filter === "all";
+    b.classList.toggle("active", active);
+    b.classList.toggle("btn-tonal", active);
+    b.classList.toggle("btn-outlined", !active);
+  });
+  $("#hw-draft-title").textContent = `暂存答题情况 · ${ctx.title || ctx.work_id}`;
+  $("#hw-draft-banner").className = "banner banner-warn";
+  $("#hw-draft-banner").textContent = "正在从学习通实时拉取当前暂存草稿（纯只读，不提交）...";
+  $("#hw-draft-stats").innerHTML = "";
+  $("#hw-draft-questions").innerHTML = `<div class="empty-hint">加载中...</div>`;
+  const previewBtn = $("#btn-hw-draft-preview");
+  if (ctx.task_url) {
+    previewBtn.href = `/api/homework/sessions/${encodeURIComponent(ctx.session_id)}/preview?url=${encodeURIComponent(
+      ctx.task_url
+    )}`;
+    previewBtn.classList.remove("hidden");
+  } else {
+    previewBtn.classList.add("hidden");
+  }
+  $("#hw-draft-modal").classList.remove("hidden");
+  await fetchHwDraftDetail();
+}
+
+async function fetchHwDraftDetail() {
+  if (!hwDraftContext) return;
+  const ctx = hwDraftContext;
+  try {
+    const { ok, data } = await apiFetch(
+      `/api/homework/sessions/${encodeURIComponent(ctx.session_id)}/draft-detail`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          course_id: ctx.course_id,
+          work_id: ctx.work_id,
+          task_url: ctx.task_url,
+        }),
+      }
+    );
+    if (!ok || !data.ok) {
+      $("#hw-draft-banner").className = "banner banner-danger";
+      $("#hw-draft-banner").textContent = data.error || "读取失败";
+      $("#hw-draft-questions").innerHTML = `<div class="empty-hint">无法加载答题情况</div>`;
+      return;
+    }
+    hwDraftData = data;
+    renderHwDraftModal();
+  } catch (err) {
+    $("#hw-draft-banner").className = "banner banner-danger";
+    $("#hw-draft-banner").textContent = `读取失败：${err.message}`;
+  }
+}
+
+function renderHwDraftModal() {
+  const d = hwDraftData;
+  if (!d) return;
+  const banner = $("#hw-draft-banner");
+  if (d.page_kind === "dowork") {
+    banner.className = "banner banner-ok";
+    const randHint = d.random_options ? " · 已自动适配学习通选项乱序（下方按页面实际顺序展示）" : "";
+    banner.textContent = `实时读取自学习通草稿：当前仅暂存未提交（已暂存 ${d.answered_count}/${d.total_questions} 题${randHint}），核对无误后可在学习通 App / 网页提交。`;
+  } else if (d.page_kind === "view") {
+    banner.className = "banner banner-warn";
+    banner.textContent = `只读查看页面（已完成或已截止${d.total_score ? ` · 得分 ${d.total_score}` : ""}，共 ${d.total_questions} 题）。`;
+  } else {
+    banner.className = "banner banner-warn";
+    banner.textContent = "未能解析出标准题目结构（可能为非标准活动任务或页面受限）。";
+  }
+
+  $("#hw-draft-stats").innerHTML = `
+    <span class="chip chip-neutral">总计 ${d.total_questions} 题</span>
+    <span class="chip chip-ok">已作答 ${d.answered_count}</span>
+    <span class="chip ${d.unanswered_count > 0 ? "chip-warn" : "chip-neutral"}">未作答 ${d.unanswered_count}</span>
+  `;
+
+  const list = (d.questions || []).filter((q) => {
+    if (hwDraftFilter === "answered") return q.is_answered;
+    if (hwDraftFilter === "unanswered") return !q.is_answered;
+    return true;
+  });
+
+  const box = $("#hw-draft-questions");
+  if (!list.length) {
+    box.innerHTML = `<div class="empty-hint">当前筛选条件下暂无题目</div>`;
+    return;
+  }
+
+  box.innerHTML = list
+    .map((q) => {
+      const savedSub = String(q.saved_submit_value || "").trim();
+      const savedDisp = String(q.saved_display_answer || "").trim();
+      const subSet = new Set(
+        q.type === "multiple"
+          ? savedSub.toUpperCase().split("").filter(Boolean)
+          : savedSub
+          ? [savedSub.toLowerCase(), savedSub.toUpperCase()]
+          : []
+      );
+      const ansChip = q.is_answered
+        ? `<span class="chip chip-ok">${d.page_kind === "view" ? "我的答案" : "已暂存"}：${escapeHtml(
+            savedDisp || savedSub
+          )}</span>`
+        : `<span class="chip chip-warn">未作答</span>`;
+      const corrChip =
+        q.is_correct === true
+          ? `<span class="chip chip-ok">判对</span>`
+          : q.is_correct === false
+          ? `<span class="chip chip-danger">判错${q.correct_answer ? ` · 正确：${escapeHtml(q.correct_answer)}` : ""}</span>`
+          : q.correct_answer
+          ? `<span class="chip chip-info">参考答案：${escapeHtml(q.correct_answer)}</span>`
+          : "";
+      const srcChip = q.source_label ? `<span class="chip chip-neutral">${escapeHtml(q.source_label)}</span>` : "";
+
+      let bodyHtml = "";
+      if (q.options && q.options.length) {
+        bodyHtml = `<div class="hw-draft-opts">${q.options
+          .map((opt) => {
+            const sv = String(opt.submit_value || "");
+            const viewLetters =
+              d.page_kind === "view" && /^[A-Ha-h\s,，、;；]+$/.test(savedDisp)
+                ? savedDisp.toUpperCase().replace(/[^A-H]/g, "")
+                : "";
+            const isSel =
+              q.is_answered &&
+              (subSet.has(sv.toUpperCase()) ||
+                subSet.has(sv.toLowerCase()) ||
+                (viewLetters && viewLetters.includes(String(opt.display_letter || "").toUpperCase())));
+            return `
+              <div class="hw-draft-opt ${isSel ? "selected" : ""}">
+                <span class="hw-draft-opt-key">${escapeHtml(opt.display_letter)}.</span>
+                <span style="flex:1;">${renderSafeStemHtml(opt.text || opt.plain_text)}</span>
+                ${isSel ? `<span>✓</span>` : ""}
+              </div>
+            `;
+          })
+          .join("")}</div>`;
+      } else {
+        bodyHtml = `<div class="hw-draft-text-ans ${q.is_answered ? "selected" : ""}">${
+          q.is_answered ? escapeHtml(savedDisp || savedSub) : "（尚未填写）"
+        }</div>`;
+      }
+
+      return `
+        <div class="hw-draft-card ${q.is_answered ? "" : "unanswered"}">
+          <div class="hw-draft-card-head">
+            <div class="hw-draft-stem">
+              <span class="chip chip-info">${escapeHtml(q.type_name || q.type)}</span>
+              ${renderSafeStemHtml(q.title || q.plain_title)}
+            </div>
+            <div class="btn-group">
+              ${ansChip}
+              ${corrChip}
+              ${srcChip}
+            </div>
+          </div>
+          ${bodyHtml}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+$("#btn-hw-refresh-sessions").addEventListener("click", initHomeworkTab);
+$("#hw-course-search").addEventListener("input", renderHwCourseChips);
+$("#btn-hw-reload-list").addEventListener("click", loadHwCourseWorks);
+$("#hw-mode-select").addEventListener("change", updateHwSelectedUi);
+$("#btn-hw-select-unsub").addEventListener("click", () => {
+  if (!hwActiveCourse) return;
+  hwWorksList.forEach((w) => {
+    if (w.can_attempt) {
+      hwSelectedMap[`${hwActiveCourse.course_id}:${w.work_id}`] = {
+        course_id: hwActiveCourse.course_id,
+        course_title: hwActiveCourse.title || hwActiveCourse.course_id,
+        work_id: w.work_id,
+        title: w.title,
+        task_url: w.task_url,
+      };
+    }
+  });
+  renderHwWorksList();
+  updateHwSelectedUi();
+});
+$("#btn-hw-clear-select").addEventListener("click", () => {
+  hwSelectedMap = {};
+  renderHwWorksList();
+  updateHwSelectedUi();
+});
+$("#btn-hw-queue-start").addEventListener("click", async () => {
+  if (!hwActiveSessionId) {
+    showToast("请先选择一个账号会话", true);
+    return;
+  }
+  const items = Object.values(hwSelectedMap);
+  if (!items.length) {
+    showToast("请先勾选至少 1 份未交作业", true);
+    return;
+  }
+  const mode = $("#hw-mode-select").value;
+  let confirmSubmit = false;
+  if (mode === "submit") {
+    const okConfirm = confirm(
+      `确认要对选中的 ${items.length} 份作业开启「自动提交」吗？\n（平时测试通常只有一次机会；若想先检查答案，请取消并选择「仅保存草稿」。）`
+    );
+    if (!okConfirm) return;
+    confirmSubmit = true;
+  }
+  const { ok, data } = await apiFetch(
+    `/api/homework/sessions/${encodeURIComponent(hwActiveSessionId)}/queue/start`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        api_profile_id: $("#hw-api-select").value,
+        no_cache: $("#hw-nocache").checked,
+        mode,
+        confirm_submit: confirmSubmit,
+        items,
+      }),
+    }
+  );
+  if (!ok || !data.ok) {
+    showToast(data.error || "启动失败", true);
+    return;
+  }
+  showToast(mode === "submit" ? `已开始排队提交 ${items.length} 份作业` : `已开始排队暂存 ${items.length} 份作业（不提交）`);
+  renderHwQueue(data);
+});
+$("#btn-hw-queue-stop").addEventListener("click", async () => {
+  if (!hwActiveSessionId) return;
+  const { ok, data } = await apiFetch(
+    `/api/homework/sessions/${encodeURIComponent(hwActiveSessionId)}/queue/stop`,
+    { method: "POST" }
+  );
+  if (!ok || !data.ok) {
+    showToast(data.error || "停止失败", true);
+    return;
+  }
+  showToast("已停止作业队列");
+  renderHwQueue(data);
+});
+$("#btn-hw-queue-clear").addEventListener("click", async () => {
+  if (!hwActiveSessionId) return;
+  const { ok, data } = await apiFetch(
+    `/api/homework/sessions/${encodeURIComponent(hwActiveSessionId)}/queue`,
+    { method: "DELETE" }
+  );
+  if (!ok || !data.ok) {
+    showToast(data.error || "清空失败", true);
+    return;
+  }
+  showToast("已清空作业队列");
+  renderHwQueue(data);
+});
+$("#btn-hw-draft-refresh").addEventListener("click", fetchHwDraftDetail);
+document.querySelectorAll(".hw-draft-filter").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    hwDraftFilter = btn.dataset.filter || "all";
+    document.querySelectorAll(".hw-draft-filter").forEach((b) => {
+      const active = b === btn;
+      b.classList.toggle("active", active);
+      b.classList.toggle("btn-tonal", active);
+      b.classList.toggle("btn-outlined", !active);
+    });
+    renderHwDraftModal();
+  });
+});
 
 // ---------------- Init ----------------
 loadAiApis();

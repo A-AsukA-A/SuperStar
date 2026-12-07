@@ -20,6 +20,7 @@ from api.progress import ProgressReporter  # noqa: F401
 from api.qr_login import qr_login_manager
 from api.question_bank import QuestionBankDAO
 from web.api_store import api_store
+from web.homework_manager import homework_manager
 from web.instance_manager import SafetyLimitError, instance_manager
 from web.session_store import session_store
 from web.system_monitor import get_system_overview, settings_store, system_monitor
@@ -570,6 +571,108 @@ def create_app() -> Flask:
     def delete_bank_course(course_id: str):
         removed = question_bank.delete_course(course_id)
         return jsonify({"ok": True, "removed": removed})
+
+    # ---------------- 课程独立作业（查看列表、核查暂存草稿、排队答题） ----------------
+
+    @app.get("/api/homework/sessions/<session_id>/courses")
+    def list_homework_courses(session_id: str):
+        try:
+            data = homework_manager.list_session_courses(session_id)
+            return jsonify({"ok": True, **data})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"拉取课程列表失败: {exc}"}), 502
+
+    @app.get("/api/homework/sessions/<session_id>/courses/<course_id>/list")
+    def list_course_homeworks_api(session_id: str, course_id: str):
+        clazz_id = request.args.get("clazz_id", "").strip()
+        cpi = request.args.get("cpi", "").strip()
+        try:
+            data = homework_manager.list_course_homeworks(session_id, course_id, clazz_id, cpi)
+            return jsonify({"ok": True, **data})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"拉取课程作业失败: {exc}"}), 502
+
+    @app.post("/api/homework/sessions/<session_id>/draft-detail")
+    def get_homework_draft_detail_api(session_id: str):
+        payload = request.get_json(silent=True) or {}
+        try:
+            data = homework_manager.get_homework_draft_detail(
+                session_id,
+                str(payload.get("course_id") or ""),
+                str(payload.get("work_id") or ""),
+                str(payload.get("task_url") or ""),
+            )
+            return jsonify({"ok": True, **data})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"读取暂存答题情况失败: {exc}"}), 502
+
+    @app.get("/api/homework/sessions/<session_id>/preview")
+    def preview_homework_page_api(session_id: str):
+        task_url = request.args.get("url", "").strip()
+        try:
+            html, _ = homework_manager.proxy_homework_html(session_id, task_url)
+            return Response(html, mimetype="text/html; charset=utf-8")
+        except KeyError as exc:
+            return Response(f"<h3>{exc}</h3>", status=404, mimetype="text/html; charset=utf-8")
+        except ValueError as exc:
+            return Response(f"<h3>{exc}</h3>", status=400, mimetype="text/html; charset=utf-8")
+        except Exception as exc:
+            return Response(f"<h3>加载作业原页失败：{exc}</h3>", status=502, mimetype="text/html; charset=utf-8")
+
+    @app.get("/api/homework/sessions/<session_id>/queue")
+    def get_homework_queue_api(session_id: str):
+        try:
+            data = homework_manager.get_queue(session_id)
+            return jsonify({"ok": True, **data})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.post("/api/homework/sessions/<session_id>/queue/start")
+    def start_homework_queue_api(session_id: str):
+        payload = request.get_json(silent=True) or {}
+        try:
+            data = homework_manager.start_queue(session_id, payload)
+            return jsonify({"ok": True, **data}), 201
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"启动作业队列失败: {exc}"}), 500
+
+    @app.post("/api/homework/sessions/<session_id>/queue/stop")
+    def stop_homework_queue_api(session_id: str):
+        try:
+            data = homework_manager.stop_queue(session_id)
+            return jsonify({"ok": True, **data})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.delete("/api/homework/sessions/<session_id>/queue")
+    def clear_homework_queue_api(session_id: str):
+        try:
+            data = homework_manager.clear_queue(session_id)
+            return jsonify({"ok": True, **data})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
 
     return app
 

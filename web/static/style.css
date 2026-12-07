@@ -490,6 +490,46 @@ code {
 .portal-remedy-msg { font-size: 0.76rem; color: var(--text-secondary); word-break: break-word; }
 a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 
+.hw-work-list {
+  display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; padding-right: 2px;
+}
+.hw-work-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: var(--surface); border: 1px solid var(--border-light); border-radius: 12px; padding: 10px 12px;
+}
+.hw-work-main { display: flex; align-items: flex-start; gap: 10px; flex: 1; min-width: 220px; }
+.hw-work-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.hw-work-title { font-weight: 500; font-size: 0.9rem; color: var(--text); word-break: break-word; }
+.hw-work-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.78rem; color: var(--text-secondary); }
+
+.hw-draft-questions {
+  display: flex; flex-direction: column; gap: 10px; max-height: 62vh; overflow-y: auto; padding-right: 4px;
+}
+.hw-draft-card {
+  background: var(--surface); border: 1px solid var(--border-light); border-radius: 12px; padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.hw-draft-card.unanswered { border-color: var(--warn); }
+.hw-draft-card-head {
+  display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap;
+}
+.hw-draft-stem { font-size: 0.9rem; font-weight: 500; color: var(--text); line-height: 1.5; word-break: break-word; }
+.hw-q-img { max-height: 44px; vertical-align: middle; margin: 2px 4px; border-radius: 4px; }
+.hw-draft-opts { display: flex; flex-direction: column; gap: 5px; }
+.hw-draft-opt {
+  display: flex; align-items: flex-start; gap: 8px; padding: 6px 10px; border-radius: 8px;
+  background: var(--surface-variant); font-size: 0.84rem; color: var(--text-secondary); line-height: 1.45;
+}
+.hw-draft-opt.selected {
+  background: var(--ok-soft); color: var(--ok); font-weight: 600; border: 1px solid rgba(24, 128, 56, 0.28);
+}
+.hw-draft-opt-key { font-weight: 700; min-width: 20px; flex-shrink: 0; }
+.hw-draft-text-ans {
+  background: var(--surface-variant); border-radius: 8px; padding: 8px 10px; font-size: 0.84rem;
+  color: var(--text); white-space: pre-wrap; word-break: break-word;
+}
+.hw-draft-text-ans.selected { background: var(--ok-soft); color: var(--ok); }
+
 .toast {
   position: fixed; right: 24px; bottom: 24px; z-index: 100;
   padding: 10px 18px; border-radius: 12px; background: #323232;

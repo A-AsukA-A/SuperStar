@@ -197,15 +197,17 @@ class Tiku:
         ctitle = str(course_title or q_info.get("course_title") or "").strip()
         options = q_info.get("options", "")
         qtype = q_info.get("type", "")
+        self.last_query_source: str = ""
         use_cache = getattr(self, "USE_CACHE", True)
         bank = self._get_bank()
 
         # 1. 优先查询按课程划分的自建本地 SQLite 题库
         if use_cache and bank is not None:
-            answer = bank.lookup(cid, q_info["title"], options, qtype)
-            if answer:
-                logger.info(f"命中自建题库[课程 {cid}]：{q_info['title']} -> {answer}")
-                return answer.strip()
+            entry = bank.lookup_entry(cid, q_info["title"], options, qtype)
+            if entry and entry.get("answer"):
+                self.last_query_source = f"bank:{entry.get('source', 'AI')}"
+                logger.info(f"命中自建题库[课程 {cid}]：{q_info['title']} -> {entry['answer']}")
+                return entry["answer"].strip()
 
         # 2. 自建题库未命中时调用 AI API 作答，校验通过后入库（即使关闭缓存也读取已知错误列表避坑）
         wrong_answers: list[str] = []
@@ -226,6 +228,7 @@ class Tiku:
                 logger.warning(f"AI 给出的答案 {answer} 已被批阅判定为错误，本次不采用")
                 return None
             if check_answer(answer, qtype, self):
+                self.last_query_source = "ai"
                 if use_cache and bank is not None:
                     bank.save(cid, ctitle, q_info["title"], options, qtype, answer, source="AI")
                 else:

@@ -35,6 +35,7 @@
 
   <nav class="tabs">
     <button class="tab-btn active" data-tab="instances">任务监控</button>
+    <button class="tab-btn" data-tab="homework">课程作业</button>
     <button class="tab-btn" data-tab="bank">自建题库</button>
     <button class="tab-btn" data-tab="ai-api">AI API</button>
   </nav>
@@ -59,7 +60,78 @@
       <div id="instance-list" class="instance-grid"></div>
     </section>
 
-    <!-- Tab 2: 自建题库（按课程划分） -->
+    <!-- Tab 2: 课程独立作业（暂存草稿与答题核查） -->
+    <section id="tab-homework" class="tab-panel">
+      <div class="toolbar">
+        <div class="btn-group" style="flex: 1; min-width: 240px;">
+          <span class="section-title">学习通课程独立作业</span>
+          <span class="chip chip-ok">默认仅暂存草稿 · 不自动提交</span>
+        </div>
+        <button id="btn-hw-refresh-sessions" class="btn btn-outlined">刷新账号与课程</button>
+      </div>
+
+      <div class="surface-box" style="margin-bottom: 12px;">
+        <div class="box-head">
+          <span>选择已登录账号</span>
+          <span id="hw-session-hint" class="hint-inline">在「新建任务」中扫码或粘贴 Cookie 即可保存账号</span>
+        </div>
+        <div id="hw-session-chips" class="session-chips">
+          <span class="hint-inline">加载中...</span>
+        </div>
+      </div>
+
+      <div class="surface-box" style="margin-bottom: 12px;">
+        <div class="box-head">
+          <span>选择课程</span>
+          <input type="text" id="hw-course-search" class="toolbar-input" placeholder="筛选课程名..." style="min-width: 180px; padding: 4px 12px;" />
+        </div>
+        <div id="hw-course-chips" class="bank-courses" style="margin-bottom: 0;">
+          <span class="hint-inline">请先选择上方账号</span>
+        </div>
+      </div>
+
+      <div class="portal-browser-box" style="margin-bottom: 12px;">
+        <div class="portal-filter-bar">
+          <div class="btn-group">
+            <span id="hw-list-title" style="font-weight: 600; font-size: 0.92rem;">作业列表</span>
+            <button type="button" id="btn-hw-select-unsub" class="btn btn-outlined btn-sm">全选未交作业</button>
+            <button type="button" id="btn-hw-clear-select" class="btn btn-text btn-sm">清空勾选</button>
+            <span id="hw-selected-chip" class="chip chip-neutral">已选 0 份</span>
+          </div>
+          <button type="button" id="btn-hw-reload-list" class="btn btn-outlined btn-sm">刷新作业列表</button>
+        </div>
+        <div id="hw-work-list" class="hw-work-list">
+          <div class="empty-hint">请选择一门课程查看独立作业</div>
+        </div>
+      </div>
+
+      <div id="hw-queue-box" class="portal-remedy-box">
+        <div class="box-head">
+          <span>作业自动排队答题</span>
+          <span id="hw-queue-summary" class="chip chip-neutral">未开始</span>
+        </div>
+        <div class="portal-remedy-controls">
+          <div class="btn-group">
+            <select id="hw-api-select" class="remedy-api-select"></select>
+            <select id="hw-mode-select" class="remedy-api-select" style="min-width: 210px;">
+              <option value="draft" selected>仅保存草稿（推荐，绝不提交）</option>
+              <option value="submit">自动提交（含主观题自动降级暂存）</option>
+            </select>
+            <label class="log-toggle"><input type="checkbox" id="hw-nocache" /> 忽略题库缓存</label>
+          </div>
+          <div class="btn-group">
+            <button type="button" id="btn-hw-queue-start" class="btn btn-primary btn-sm">开始排队暂存 (0)</button>
+            <button type="button" id="btn-hw-queue-stop" class="btn btn-danger btn-sm hidden">停止队列</button>
+            <button type="button" id="btn-hw-queue-clear" class="btn btn-text btn-sm">清空队列</button>
+          </div>
+        </div>
+        <div id="hw-queue-list" class="portal-remedy-list">
+          <div class="empty-hint">勾选上方未交作业，点击「开始排队暂存」自动填好答案并保存到学习通草稿，随后可点击「查看暂存答题」逐题核查</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: 自建题库（按课程划分） -->
     <section id="tab-bank" class="tab-panel">
       <div class="toolbar">
         <div class="btn-group" style="flex: 1; min-width: 240px;">
@@ -410,6 +482,40 @@
 
       <div class="modal-foot">
         <button type="button" class="btn btn-text" data-close-modal="portal-modal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 作业暂存答题情况核查弹窗（纯只读查看学习通实时草稿） -->
+  <div id="hw-draft-modal" class="modal hidden">
+    <div class="modal-backdrop" data-close-modal="hw-draft-modal"></div>
+    <div class="modal-dialog modal-xl">
+      <div class="modal-head">
+        <h3 id="hw-draft-title">暂存答题情况</h3>
+        <div class="btn-group">
+          <button type="button" id="btn-hw-draft-refresh" class="btn btn-outlined btn-sm">刷新最新草稿</button>
+          <a id="btn-hw-draft-preview" class="btn btn-tonal btn-sm hidden" target="_blank" rel="noopener">免登录原页</a>
+          <button class="icon-btn" data-close-modal="hw-draft-modal">&times;</button>
+        </div>
+      </div>
+
+      <div id="hw-draft-banner" class="banner banner-ok" style="margin-bottom: 10px;"></div>
+
+      <div class="portal-filter-bar" style="margin-bottom: 10px;">
+        <div class="btn-group">
+          <button type="button" class="btn btn-tonal btn-sm hw-draft-filter active" data-filter="all">全部</button>
+          <button type="button" class="btn btn-outlined btn-sm hw-draft-filter" data-filter="answered">已暂存</button>
+          <button type="button" class="btn btn-outlined btn-sm hw-draft-filter" data-filter="unanswered">未作答</button>
+        </div>
+        <div id="hw-draft-stats" class="btn-group"></div>
+      </div>
+
+      <div id="hw-draft-questions" class="hw-draft-questions">
+        <div class="empty-hint">加载中...</div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn btn-text" data-close-modal="hw-draft-modal">关闭</button>
       </div>
     </div>
   </div>

@@ -179,13 +179,13 @@ class QuestionBankDAO:
                     (new_hash, row["id"]),
                 )
 
-    def lookup(
+    def lookup_entry(
         self,
         course_id: str,
         title: str,
         options: str = "",
         q_type: str = "",
-    ) -> Optional[str]:
+    ) -> Optional[dict[str, str]]:
         self._ensure_schema()
         cid = str(course_id or "default").strip() or "default"
         q_hash = compute_question_hash(title, options, q_type)
@@ -202,7 +202,17 @@ class QuestionBankDAO:
                 (row["id"],),
             )
             conn.commit()
-            return str(row["answer"])
+            return {"answer": str(row["answer"]), "source": str(row["source"] or SOURCE_AI)}
+
+    def lookup(
+        self,
+        course_id: str,
+        title: str,
+        options: str = "",
+        q_type: str = "",
+    ) -> Optional[str]:
+        entry = self.lookup_entry(course_id, title, options, q_type)
+        return entry["answer"] if entry else None
 
     def save(
         self,
