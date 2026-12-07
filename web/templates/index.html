@@ -65,7 +65,8 @@
       <div class="toolbar">
         <div class="btn-group" style="flex: 1; min-width: 240px;">
           <span class="section-title">学习通课程独立作业</span>
-          <span class="chip chip-ok">默认仅暂存草稿 · 不自动提交</span>
+          <span class="chip chip-ok">默认仅暂存草稿 · 核对后一键提交</span>
+          <span class="chip chip-info">防检测：分段暂存 · 拟人节流 · 作业冷却</span>
         </div>
         <button id="btn-hw-refresh-sessions" class="btn btn-outlined">刷新账号与课程</button>
       </div>
@@ -499,12 +500,13 @@
         </div>
       </div>
 
+      <div id="hw-draft-score-bar" class="hw-score-banner hidden" style="margin-bottom: 10px;"></div>
       <div id="hw-draft-banner" class="banner banner-ok" style="margin-bottom: 10px;"></div>
 
       <div class="portal-filter-bar" style="margin-bottom: 10px;">
         <div class="btn-group">
           <button type="button" class="btn btn-tonal btn-sm hw-draft-filter active" data-filter="all">全部</button>
-          <button type="button" class="btn btn-outlined btn-sm hw-draft-filter" data-filter="answered">已暂存</button>
+          <button type="button" class="btn btn-outlined btn-sm hw-draft-filter" data-filter="answered">已作答</button>
           <button type="button" class="btn btn-outlined btn-sm hw-draft-filter" data-filter="unanswered">未作答</button>
         </div>
         <div id="hw-draft-stats" class="btn-group"></div>
@@ -515,6 +517,7 @@
       </div>
 
       <div class="modal-foot">
+        <button type="button" id="btn-hw-draft-submit" class="btn btn-primary hidden">确认提交作业并查看分数</button>
         <button type="button" class="btn btn-text" data-close-modal="hw-draft-modal">关闭</button>
       </div>
     </div>

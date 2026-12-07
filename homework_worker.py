@@ -7,6 +7,7 @@ import argparse
 import configparser
 import json
 import os
+import random
 import re
 import signal
 import tempfile
@@ -234,6 +235,8 @@ def run_homework_queue(
             has_subjective = False
             has_unsupported = False
             last_flush = 0.0
+            save_version = 1
+            next_checkpoint = random.randint(12, 18)
 
             for q_idx, q in enumerate(questions, 1):
                 if stop_event.is_set():
@@ -243,7 +246,7 @@ def run_homework_queue(
 
                 now = time.time()
                 if q_idx == 1 or (now - last_flush) >= 1.2:
-                    item["message"] = f"答题中：第 {q_idx}/{total_q} 题"
+                    item["message"] = f"答题中：第 {q_idx}/{total_q} 题（防检测拟人节流）"
                     queue_data["updated_at"] = int(now)
                     _atomic_write_json(queue_file, queue_data)
                     last_flush = now
@@ -263,7 +266,8 @@ def run_homework_queue(
                     has_subjective = True
 
                 if query_delay > 0 and q_idx > 1:
-                    time.sleep(query_delay)
+                    if stop_event.wait(query_delay):
+                        break
 
                 q_info = {
                     "id": qid,
@@ -271,7 +275,9 @@ def run_homework_queue(
                     "options": q.get("canonical_options") or "",
                     "type": q_type,
                 }
+                q_t0 = time.monotonic()
                 raw_ans = tiku.query(q_info, course_id=cid, course_title=ctitle)
+                elapsed = time.monotonic() - q_t0
                 src = getattr(tiku, "last_query_source", "") or "ai"
                 mapped = _match_option_answer(raw_ans, q, tiku) if raw_ans else ""
 
@@ -293,11 +299,33 @@ def run_homework_queue(
                     else:
                         meta_by_qid[qid] = {"source": "unanswered", "source_label": _source_label("unanswered")}
 
+                # 防检测：命中本地题库瞬间返回时补充拟人阅读停顿，避免整份作业秒级完成
+                if elapsed < 1.2 and q_idx < total_q:
+                    if stop_event.wait(random.uniform(1.2, 2.6)):
+                        break
+
+                # 防检测：分段渐进暂存草稿（每 12~18 题存一次，模拟真实做题习惯并递增 version）
+                if q_idx >= next_checkpoint and q_idx < total_q and answers_by_qid:
+                    try:
+                        cp_res = save_or_submit_homework(
+                            session, parsed, answers_by_qid, submit=False, version=save_version
+                        )
+                        if cp_res.get("ok"):
+                            save_version += 1
+                            item["message"] = f"已分段暂存 {answered_count}/{total_q} 题，继续作答..."
+                            queue_data["updated_at"] = int(time.time())
+                            _atomic_write_json(queue_file, queue_data)
+                    except Exception as cp_exc:
+                        logger.debug(f"作业分段暂存异常（忽略继续）: {cp_exc}")
+                    next_checkpoint = q_idx + random.randint(12, 18)
+
             if stop_event.is_set():
                 # 停止前把已答出的部分也安全暂存草稿，不浪费 AI 调用
                 if answers_by_qid:
                     try:
-                        save_or_submit_homework(session, parsed, answers_by_qid, submit=False)
+                        save_or_submit_homework(
+                            session, parsed, answers_by_qid, submit=False, version=save_version
+                        )
                     except Exception:
                         pass
                 item["status"] = "stopped"
@@ -316,14 +344,53 @@ def run_homework_queue(
                 else:
                     effective_submit = True
 
+            if effective_submit:
+                # 正式提交前拟人检查停顿，避免最后一题答完毫秒级交卷
+                item["message"] = "防检测检查停顿中，即将提交..."
+                queue_data["updated_at"] = int(time.time())
+                _atomic_write_json(queue_file, queue_data)
+                if stop_event.wait(random.uniform(4.0, 8.0)):
+                    item["status"] = "stopped"
+                    item["message"] = "提交前已手动停止（草稿已保留）"
+                    continue
+
             item["message"] = "正在提交作业..." if effective_submit else f"正在保存草稿（{answered_count}/{total_q} 题）..."
             queue_data["updated_at"] = int(time.time())
             _atomic_write_json(queue_file, queue_data)
 
-            res = save_or_submit_homework(session, parsed, answers_by_qid, submit=effective_submit)
+            res = save_or_submit_homework(
+                session, parsed, answers_by_qid, submit=effective_submit, version=save_version
+            )
             now_ts = int(time.time())
 
-            # 持久化每题答题来源与暂存摘要，供「查看暂存答题」实时融合展示
+            total_score = ""
+            full_score = ""
+            correct_count = 0
+            wrong_count = 0
+            if res.get("ok") and effective_submit:
+                try:
+                    time.sleep(1.5)
+                    rev_parsed, rev_html = fetch_and_parse_homework(session, task_url)
+                    total_score = str(rev_parsed.get("total_score") or "")
+                    full_score = str(rev_parsed.get("full_score") or "")
+                    correct_count = int(rev_parsed.get("correct_count") or 0)
+                    wrong_count = int(rev_parsed.get("wrong_count") or 0)
+                    review = parse_review_html(rev_html)
+                    rev_qs = [
+                        {
+                            "id": q["id"],
+                            "title": q["title"],
+                            "options": q.get("canonical_options") or "",
+                            "type": q["type"],
+                            "answerField": {f"answer{q['id']}": str(answers_by_qid.get(q["id"]) or "")},
+                        }
+                        for q in questions
+                    ]
+                    apply_review(tiku._get_bank(), cid, ctitle, rev_qs, review)
+                except Exception as exc:
+                    logger.debug(f"独立作业提交后批阅回写跳过: {exc}")
+
+            # 持久化每题答题来源与暂存/成绩摘要，供「查看暂存答题」实时融合展示
             draft_file = os.path.join(drafts_dir, f"{cid}_{work_id}.json")
             _atomic_write_json(
                 draft_file,
@@ -338,6 +405,10 @@ def run_homework_queue(
                     "msg": res.get("msg", ""),
                     "total_questions": total_q,
                     "answered_count": answered_count,
+                    "total_score": total_score,
+                    "full_score": full_score,
+                    "correct_count": correct_count,
+                    "wrong_count": wrong_count,
                     "saved_at": now_ts,
                     "questions_meta": meta_by_qid,
                 },
@@ -345,26 +416,15 @@ def run_homework_queue(
 
             if res.get("ok"):
                 if effective_submit:
-                    # 提交成功后尝试拉一次批阅结果反哺自建题库
-                    try:
-                        time.sleep(1.0)
-                        _, rev_html = fetch_and_parse_homework(session, task_url)
-                        review = parse_review_html(rev_html)
-                        rev_qs = [
-                            {
-                                "id": q["id"],
-                                "title": q["title"],
-                                "options": q.get("canonical_options") or "",
-                                "type": q["type"],
-                                "answerField": {f"answer{q['id']}": str(answers_by_qid.get(q["id"]) or "")},
-                            }
-                            for q in questions
-                        ]
-                        apply_review(tiku._get_bank(), cid, ctitle, rev_qs, review)
-                    except Exception as exc:
-                        logger.debug(f"独立作业提交后批阅回写跳过: {exc}")
+                    score_txt = (
+                        f"得分 {total_score}" + (f" / {full_score} 分" if full_score and "/" not in total_score else "")
+                        if total_score
+                        else "待批阅/暂未出分"
+                    )
                     item["status"] = "done"
-                    item["message"] = f"已正式提交（{answered_count}/{total_q} 题 · {res.get('msg', '成功')}）"
+                    item["message"] = f"已正式提交（{answered_count}/{total_q} 题 · {score_txt}）"
+                    item["total_score"] = total_score
+                    item["full_score"] = full_score
                 else:
                     extra = f"（{downgrade_reason}）" if downgrade_reason else ""
                     item["status"] = "done"
@@ -386,6 +446,14 @@ def run_homework_queue(
             queue_data["failed_count"] = sum(1 for x in items if x.get("status") == "failed")
             queue_data["updated_at"] = int(time.time())
             _atomic_write_json(queue_file, queue_data)
+
+        # 防检测：多份作业之间随机冷却 12~24 秒，避免连续高频操作
+        if idx + 1 < len(items) and not stop_event.is_set():
+            cooldown = random.uniform(12.0, 24.0)
+            items[idx + 1]["message"] = f"防检测作业间冷却中（约 {int(cooldown)} 秒）..."
+            queue_data["updated_at"] = int(time.time())
+            _atomic_write_json(queue_file, queue_data)
+            stop_event.wait(cooldown)
 
     if stop_event.is_set():
         for item in items:

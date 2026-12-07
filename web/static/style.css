@@ -529,6 +529,13 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; }
   color: var(--text); white-space: pre-wrap; word-break: break-word;
 }
 .hw-draft-text-ans.selected { background: var(--ok-soft); color: var(--ok); }
+.hw-score-banner {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+  padding: 12px 16px; border-radius: 12px;
+  background: var(--ok-soft); border: 1px solid rgba(24, 128, 56, 0.28); color: var(--ok);
+}
+.hw-score-value { font-size: 1.25rem; font-weight: 700; letter-spacing: 0.2px; }
+.hw-score-meta { font-size: 0.84rem; color: var(--text-secondary); }
 
 .toast {
   position: fixed; right: 24px; bottom: 24px; z-index: 100;

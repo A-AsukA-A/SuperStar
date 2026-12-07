@@ -618,6 +618,27 @@ def create_app() -> Flask:
         except Exception as exc:
             return jsonify({"ok": False, "error": f"读取暂存答题情况失败: {exc}"}), 502
 
+    @app.post("/api/homework/sessions/<session_id>/submit-draft")
+    def submit_homework_draft_api(session_id: str):
+        payload = request.get_json(silent=True) or {}
+        try:
+            data = homework_manager.submit_homework_draft(
+                session_id,
+                str(payload.get("course_id") or ""),
+                str(payload.get("work_id") or ""),
+                str(payload.get("task_url") or ""),
+                confirm_submit=bool(payload.get("confirm_submit")),
+                course_title=str(payload.get("course_title") or ""),
+            )
+            status_code = 200 if data.get("ok") else 409
+            return jsonify(data), status_code
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"提交作业失败: {exc}"}), 502
+
     @app.get("/api/homework/sessions/<session_id>/preview")
     def preview_homework_page_api(session_id: str):
         task_url = request.args.get("url", "").strip()

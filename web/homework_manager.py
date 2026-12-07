@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -19,8 +20,11 @@ from api.base import _build_isolated_session, fetch_courses_with_cookies
 from api.homework import (
     fetch_and_parse_homework,
     fetch_course_homeworks,
+    save_or_submit_homework,
     validate_chaoxing_url,
 )
+from api.question_bank import QuestionBankDAO
+from api.work_review import apply_review, parse_review_html
 from web.api_store import api_store
 from web.instance_manager import InstanceManager, _inject_html_base
 from web.session_store import session_store
@@ -134,6 +138,10 @@ class HomeworkManager:
                     "saved_at": local_draft.get("saved_at"),
                     "mode": local_draft.get("mode", "draft"),
                     "submitted": bool(local_draft.get("submitted")),
+                    "total_score": str(local_draft.get("total_score") or ""),
+                    "full_score": str(local_draft.get("full_score") or ""),
+                    "correct_count": int(local_draft.get("correct_count") or 0),
+                    "wrong_count": int(local_draft.get("wrong_count") or 0),
                 }
             else:
                 w["local_draft"] = None
@@ -180,6 +188,7 @@ class HomeworkManager:
                     "saved_submit_value": q.get("saved_submit_value", ""),
                     "saved_display_answer": q.get("saved_display_answer", ""),
                     "correct_answer": q.get("correct_answer", ""),
+                    "question_score": q.get("question_score", ""),
                     "is_correct": q.get("is_correct"),
                     "is_answered": bool(q.get("is_answered")),
                     "source_label": src_label,
@@ -191,13 +200,172 @@ class HomeworkManager:
             "title": parsed.get("title") or (local_draft or {}).get("title") or "",
             "final_url": parsed.get("final_url", clean_url),
             "random_options": bool(parsed.get("random_options")),
-            "total_score": parsed.get("total_score", ""),
+            "total_score": parsed.get("total_score", "") or str((local_draft or {}).get("total_score") or ""),
+            "full_score": parsed.get("full_score", "") or str((local_draft or {}).get("full_score") or ""),
+            "correct_count": int(parsed.get("correct_count") or 0),
+            "wrong_count": int(parsed.get("wrong_count") or 0),
             "total_questions": int(parsed.get("total_questions") or len(questions_view)),
             "answered_count": int(parsed.get("answered_count") or 0),
             "unanswered_count": int(parsed.get("unanswered_count") or 0),
             "saved_at": (local_draft or {}).get("saved_at"),
             "local_mode": (local_draft or {}).get("mode"),
             "questions": questions_view,
+        }
+
+    def submit_homework_draft(
+        self,
+        session_id: str,
+        course_id: str,
+        work_id: str,
+        task_url: str,
+        *,
+        confirm_submit: bool = False,
+        course_title: str = "",
+    ) -> dict[str, Any]:
+        """将学习通上已暂存的草稿正式提交，并立即拉取批阅结果返回总分与逐题得分（含防检测节流）。"""
+        if not confirm_submit:
+            raise ValueError("正式提交需要显式二次确认（confirm_submit=true）")
+        clean_url = validate_chaoxing_url(task_url)
+        _, cookies, _ = self._require_cookies(session_id)
+
+        with self._lock:
+            queue_path = os.path.join(self._sess_hw_dir(session_id), "queue.json")
+            if self._is_running(session_id, _read_json(queue_path)):
+                raise ValueError("当前账号有作业队列正在运行，请等待完成或先停止后再手动提交")
+
+        session = _build_isolated_session(cookies)
+        parsed, _ = fetch_and_parse_homework(session, clean_url)
+        if parsed.get("page_kind") != "dowork":
+            raise ValueError("该作业当前不可提交（可能已完成或已截止）")
+        if int(parsed.get("answered_count") or 0) <= 0:
+            raise ValueError("学习通草稿中暂无已填答案，请先执行暂存答题")
+
+        # 读取学习通页面当前真实暂存的全部答案（保证提交的 100% 是用户核对过的内容）
+        answers_by_qid: dict[str, Any] = {}
+        for q in parsed.get("questions") or []:
+            qid = q["id"]
+            if q["type"] == "completion" and q.get("blank_count", 0) > 0:
+                answers_by_qid[qid] = list(q.get("blank_values") or [])
+            else:
+                answers_by_qid[qid] = str(q.get("saved_submit_value") or "")
+
+        # 防检测：模拟打开草稿核对后的自然停顿（3.5~7.5 秒），避免打开页面后 0 秒瞬交
+        time.sleep(random.uniform(3.5, 7.5))
+
+        res = save_or_submit_homework(session, parsed, answers_by_qid, submit=True, version=2)
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "error": res.get("msg") or "提交失败",
+                "captcha_required": bool(res.get("captcha_required")),
+            }
+
+        # 等待学习通自动批阅完成，拉取分数与逐题对错并反哺自建题库
+        time.sleep(1.5)
+        view_parsed, view_html = fetch_and_parse_homework(session, clean_url)
+        total_score = str(view_parsed.get("total_score") or "")
+        full_score = str(view_parsed.get("full_score") or "")
+        correct_count = int(view_parsed.get("correct_count") or 0)
+        wrong_count = int(view_parsed.get("wrong_count") or 0)
+
+        cid = str(course_id or "").strip()
+        wid = str(work_id or "").strip()
+        review_stats = {"verified": 0, "corrected": 0, "wrong": 0, "unknown": 0}
+        try:
+            review = parse_review_html(view_html)
+            bank = QuestionBankDAO()
+            rev_qs = [
+                {
+                    "id": q["id"],
+                    "title": q["title"],
+                    "options": q.get("canonical_options") or "",
+                    "type": q["type"],
+                    "answerField": {f"answer{q['id']}": str(q.get("saved_submit_value") or "")},
+                }
+                for q in parsed.get("questions") or []
+            ]
+            review_stats = apply_review(bank, cid, str(course_title or ""), rev_qs, review)
+        except Exception:
+            pass
+
+        draft_path = os.path.join(self._drafts_dir(session_id), f"{cid}_{wid}.json") if cid and wid else ""
+        local_draft = _read_json(draft_path) or {} if draft_path else {}
+        now_ts = int(time.time())
+        if draft_path:
+            local_draft.update(
+                {
+                    "course_id": cid,
+                    "course_title": str(course_title or local_draft.get("course_title") or ""),
+                    "work_id": wid,
+                    "title": view_parsed.get("title") or parsed.get("title") or local_draft.get("title") or "",
+                    "mode": "submit",
+                    "submitted": True,
+                    "ok": True,
+                    "msg": res.get("msg", "提交成功"),
+                    "total_questions": int(view_parsed.get("total_questions") or parsed.get("total_questions") or 0),
+                    "answered_count": int(parsed.get("answered_count") or 0),
+                    "total_score": total_score,
+                    "full_score": full_score,
+                    "correct_count": correct_count,
+                    "wrong_count": wrong_count,
+                    "review_stats": review_stats,
+                    "submitted_at": now_ts,
+                    "saved_at": local_draft.get("saved_at") or now_ts,
+                }
+            )
+            _atomic_write_json(draft_path, local_draft)
+
+        local_qmeta = local_draft.get("questions_meta") or {}
+        questions_view: list[dict[str, Any]] = []
+        for q in view_parsed.get("questions") or []:
+            qid = str(q.get("id") or "")
+            lm = local_qmeta.get(qid) or {}
+            src_label = str(lm.get("source_label") or ("已提交" if q.get("is_answered") else "未作答"))
+            questions_view.append(
+                {
+                    "id": qid,
+                    "index": q.get("index"),
+                    "type": q.get("type"),
+                    "type_name": q.get("type_name"),
+                    "title": q.get("title"),
+                    "plain_title": q.get("plain_title"),
+                    "options": q.get("options") or [],
+                    "saved_submit_value": q.get("saved_submit_value", ""),
+                    "saved_display_answer": q.get("saved_display_answer", ""),
+                    "correct_answer": q.get("correct_answer", ""),
+                    "question_score": q.get("question_score", ""),
+                    "is_correct": q.get("is_correct"),
+                    "is_answered": bool(q.get("is_answered")),
+                    "source_label": src_label,
+                }
+            )
+
+        detail = {
+            "page_kind": view_parsed.get("page_kind", "view"),
+            "title": view_parsed.get("title") or parsed.get("title") or "",
+            "final_url": view_parsed.get("final_url", clean_url),
+            "random_options": False,
+            "total_score": total_score,
+            "full_score": full_score,
+            "correct_count": correct_count,
+            "wrong_count": wrong_count,
+            "total_questions": int(view_parsed.get("total_questions") or len(questions_view)),
+            "answered_count": int(view_parsed.get("answered_count") or parsed.get("answered_count") or 0),
+            "unanswered_count": int(view_parsed.get("unanswered_count") or 0),
+            "saved_at": now_ts,
+            "local_mode": "submit",
+            "questions": questions_view,
+        }
+        return {
+            "ok": True,
+            "msg": res.get("msg", "提交成功"),
+            "stuStatus": res.get("stuStatus"),
+            "total_score": total_score,
+            "full_score": full_score,
+            "correct_count": correct_count,
+            "wrong_count": wrong_count,
+            "review_stats": review_stats,
+            "detail": detail,
         }
 
     def proxy_homework_html(self, session_id: str, task_url: str) -> tuple[str, str]:

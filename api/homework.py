@@ -418,11 +418,19 @@ def _parse_homework_view(
     page_title: str,
     font_decoder,
 ) -> dict[str, Any]:
-    """解析只读查看页（/mooc2/work/view，已完成或已截止作业）。"""
+    """解析只读查看页（/mooc2/work/view，已完成或已截止作业，提取总分、满分与每题批阅结果）。"""
     q_divs = soup.select("div.questionLi") or soup.select("div.singleQuesId")
     questions: list[dict[str, Any]] = []
-    score_el = soup.select_one("span.scoreNum") or soup.select_one(".score")
+    score_el = (
+        soup.select_one(".resultNum")
+        or soup.select_one("span.scoreNum")
+        or soup.select_one(".score")
+    )
     total_score = _clean_text(score_el.get_text(" ", strip=True)) if score_el else ""
+    info_el = soup.select_one(".infoHead")
+    info_text = _clean_text(info_el.get_text(" ", strip=True)) if info_el else ""
+    full_m = re.search(r"满分\s*[：:]\s*(\d+(?:\.\d+)?)", info_text)
+    full_score = full_m.group(1) if full_m else ""
 
     for idx, q_div in enumerate(q_divs, 1):
         qid = str(q_div.attrs.get("data") or "").strip() or str(idx)
@@ -446,18 +454,22 @@ def _parse_homework_view(
                 }
             )
 
-        # 提取我的答案 / 正确答案 / 对错
+        # 提取我的答案 / 正确答案 / 单题得分 / 对错
         my_ans = ""
         correct_ans = ""
+        question_score = ""
         is_correct: Optional[bool] = None
         mark_box = q_div.select_one("div.mark_answer")
         if mark_box:
+            q_score_el = mark_box.select_one(".mark_score") or mark_box.select_one(".totalScore")
+            if q_score_el:
+                question_score = _clean_text(q_score_el.get_text(" ", strip=True))
             my_el = mark_box.select_one(".stuAnswerContent") or mark_box.select_one(".myAnswerContent")
             if my_el:
-                my_ans = _clean_text(my_el.get_text(" ", strip=True))
+                my_ans = _clean_text(my_el.get_text(" ", strip=True)).strip(" ;；")
             ca_el = mark_box.select_one(".rightAnswerContent") or mark_box.select_one(".correctAnswer")
             if ca_el:
-                correct_ans = _clean_text(ca_el.get_text(" ", strip=True))
+                correct_ans = _clean_text(ca_el.get_text(" ", strip=True)).strip(" ;；")
             box_txt = mark_box.get_text("\n")
             if font_decoder:
                 try:
@@ -465,18 +477,34 @@ def _parse_homework_view(
                 except Exception:
                     pass
             if not my_ans:
-                mm = re.search(r"我的答案[ \t]*[：:][ \t]*\n?[ \t]*([^\n]+)", box_txt)
+                mm = re.search(
+                    r"我的答案[ \t]*[：:][ \t]*\n?[ \t]*(.+?)(?=\n|正确答案|参考答案|答案解析|得分|$)",
+                    box_txt,
+                )
                 if mm:
-                    my_ans = _clean_text(mm.group(1))
+                    my_ans = _clean_text(mm.group(1)).strip(" ;；")
             if not correct_ans:
-                cm = re.search(r"(?:正确答案|参考答案)[ \t]*[：:][ \t]*\n?[ \t]*([^\n]+)", box_txt)
+                cm = re.search(
+                    r"(?:正确答案|参考答案)[ \t]*[：:][ \t]*\n?[ \t]*(.+?)(?=\n|答案解析|得分|$)",
+                    box_txt,
+                )
                 if cm:
-                    correct_ans = _clean_text(cm.group(1))
+                    correct_ans = _clean_text(cm.group(1)).strip(" ;；")
             classes = {c for tag in mark_box.find_all(True) for c in (tag.get("class") or [])}
             if classes & {"marking_cuo", "cuo", "marking_bandui", "bandui"}:
                 is_correct = False
             elif classes & {"marking_dui", "dui"}:
                 is_correct = True
+            elif question_score:
+                sm = re.search(r"(\d+(?:\.\d+)?)", question_score)
+                fm = re.search(r"[（(][^）)]*?(\d+(?:\.\d+)?)\s*分[)）]", plain_title)
+                if sm and fm and "待批阅" not in box_txt:
+                    try:
+                        sc, fl = float(sm.group(1)), float(fm.group(1))
+                        if fl > 0:
+                            is_correct = sc >= fl
+                    except ValueError:
+                        pass
 
         questions.append(
             {
@@ -494,17 +522,23 @@ def _parse_homework_view(
                 "saved_submit_value": my_ans,
                 "saved_display_answer": my_ans,
                 "correct_answer": correct_ans,
+                "question_score": question_score,
                 "is_correct": is_correct,
                 "is_answered": bool(my_ans),
             }
         )
 
     answered_count = sum(1 for q in questions if q["is_answered"])
+    correct_count = sum(1 for q in questions if q["is_correct"] is True)
+    wrong_count = sum(1 for q in questions if q["is_correct"] is False)
     return {
         "page_kind": "view" if questions else "unsupported",
         "title": page_title,
         "final_url": final_url,
         "total_score": total_score,
+        "full_score": full_score,
+        "correct_count": correct_count,
+        "wrong_count": wrong_count,
         "total_questions": len(questions),
         "answered_count": answered_count,
         "unanswered_count": len(questions) - answered_count,
@@ -530,18 +564,20 @@ def build_homework_submit_payload(
     answers_by_qid: dict[str, Any],
     *,
     submit: bool = False,
+    version: int = 1,
 ) -> tuple[str, dict[str, str]]:
     """构造新版独立作业（addStudentWorkNewWeb）的保存草稿 / 正式提交请求。"""
     if parsed.get("page_kind") != "dowork":
         raise ValueError("该作业页面不可作答（可能已截止或已提交）")
 
     py_flag = "" if submit else "1"
+    ver = max(1, int(version or 1))
     action_url = urllib.parse.urljoin(parsed["final_url"], parsed["form_action"])
     sep = "&" if "?" in action_url else "?"
     query_parts = []
     if not submit:
         query_parts.append("pyFlag=1")
-    query_parts.extend(["ua=pc", "formType=post", "saveStatus=1", "version=1"])
+    query_parts.extend(["ua=pc", "formType=post", "saveStatus=1", f"version={ver}"])
     ajax_url = f"{action_url}{sep}{'&'.join(query_parts)}"
 
     data: dict[str, str] = dict(parsed.get("form_fields") or {})
@@ -585,10 +621,21 @@ def save_or_submit_homework(
     answers_by_qid: dict[str, Any],
     *,
     submit: bool = False,
+    version: int = 1,
 ) -> dict[str, Any]:
     """执行独立作业暂存草稿（默认 submit=False）或正式提交（submit=True）。"""
+    common_headers = {
+        "Referer": parsed["final_url"],
+        "Origin": "https://mooc1.chaoxing.com",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
+    }
     if submit:
-        # 正式提交前先走一次官方 /work/validate 校验
+        # 正式提交前按官网顺序走 /work/validate 校验；遇异常或验证码立即停机不硬闯
         fields = parsed.get("form_fields") or {}
         try:
             vr = session.get(
@@ -598,25 +645,32 @@ def save_or_submit_homework(
                     "classId": fields.get("classId", ""),
                     "cpi": fields.get("cpi", ""),
                 },
-                headers={"Referer": parsed["final_url"], "X-Requested-With": "XMLHttpRequest"},
+                headers=common_headers,
                 timeout=12,
             )
             if vr.status_code == 200:
                 vj = vr.json()
-                if vj.get("status") == 1:
+                st = vj.get("status")
+                if st == 1:
                     return {"ok": False, "msg": "账号状态异常，请重新登录学习通", "submitted": False}
+                if st == 2:
+                    return {
+                        "ok": False,
+                        "captcha_required": True,
+                        "msg": "学习通要求人机验证，已保留全部暂存草稿，请到学习通 App/网页手动点击提交",
+                        "submitted": False,
+                    }
         except Exception as exc:
             logger.debug(f"作业提交前 validate 检查异常（忽略继续）: {exc}")
 
-    ajax_url, payload = build_homework_submit_payload(parsed, answers_by_qid, submit=submit)
+    ajax_url, payload = build_homework_submit_payload(
+        parsed, answers_by_qid, submit=submit, version=version
+    )
     resp = session.post(
         ajax_url,
         data=payload,
         headers={
-            "Referer": parsed["final_url"],
-            "Origin": "https://mooc1.chaoxing.com",
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
+            **common_headers,
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         },
         timeout=20,

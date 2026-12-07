@@ -2187,10 +2187,15 @@ function renderHwWorksList() {
     .map((w, idx) => {
       const key = `${hwActiveCourse.course_id}:${w.work_id}`;
       const checked = Boolean(hwSelectedMap[key]) ? "checked" : "";
+      const scoreText = w.local_draft?.total_score
+        ? `${w.local_draft.total_score}${w.local_draft.full_score && !String(w.local_draft.total_score).includes("/") ? ` / ${w.local_draft.full_score} 分` : ""}`
+        : "";
       const draftPill = w.local_draft
         ? `<span class="chip ${w.local_draft.submitted ? "chip-ok" : "chip-info"}">${
-            w.local_draft.submitted ? "已提交" : "已暂存"
-          } ${w.local_draft.answered_count}/${w.local_draft.total_questions} 题</span>`
+            w.local_draft.submitted
+              ? (scoreText ? `已提交 · 得分 ${escapeHtml(scoreText)}` : `已提交 ${w.local_draft.answered_count}/${w.local_draft.total_questions} 题`)
+              : `已暂存 ${w.local_draft.answered_count}/${w.local_draft.total_questions} 题`
+          }</span>`
         : "";
       const nonStd = !w.is_standard_work ? `<span class="chip chip-neutral">移动端活动/非标准试卷</span>` : "";
       const btnLabel = w.status_code === "unsubmitted" ? "查看暂存答题" : "查看答题情况";
@@ -2330,6 +2335,7 @@ window.openHwDraftModalByIndex = (idx) => {
   openHwDraftModal({
     session_id: hwActiveSessionId,
     course_id: hwActiveCourse.course_id,
+    course_title: hwActiveCourse.title || hwActiveCourse.course_id,
     work_id: w.work_id,
     title: w.title,
     task_url: w.task_url,
@@ -2343,6 +2349,7 @@ window.openHwDraftFromQueue = (idx) => {
   openHwDraftModal({
     session_id: hwActiveSessionId,
     course_id: it.course_id,
+    course_title: it.course_title || it.course_id,
     work_id: it.work_id,
     title: it.title,
     task_url: it.task_url,
@@ -2360,6 +2367,12 @@ async function openHwDraftModal(ctx) {
     b.classList.toggle("btn-outlined", !active);
   });
   $("#hw-draft-title").textContent = `暂存答题情况 · ${ctx.title || ctx.work_id}`;
+  $("#hw-draft-score-bar").classList.add("hidden");
+  $("#hw-draft-score-bar").innerHTML = "";
+  const submitBtn = $("#btn-hw-draft-submit");
+  submitBtn.classList.add("hidden");
+  submitBtn.disabled = false;
+  submitBtn.textContent = "确认提交作业并查看分数";
   $("#hw-draft-banner").className = "banner banner-warn";
   $("#hw-draft-banner").textContent = "正在从学习通实时拉取当前暂存草稿（纯只读，不提交）...";
   $("#hw-draft-stats").innerHTML = "";
@@ -2410,13 +2423,43 @@ function renderHwDraftModal() {
   const d = hwDraftData;
   if (!d) return;
   const banner = $("#hw-draft-banner");
+  const scoreBar = $("#hw-draft-score-bar");
+  const submitBtn = $("#btn-hw-draft-submit");
+
+  if (d.page_kind === "dowork" && Number(d.answered_count || 0) > 0) {
+    submitBtn.classList.remove("hidden");
+    submitBtn.disabled = false;
+    submitBtn.textContent = `确认提交作业并查看分数（已暂存 ${d.answered_count}/${d.total_questions} 题）`;
+  } else {
+    submitBtn.classList.add("hidden");
+  }
+
+  if (d.total_score) {
+    const fullPart = d.full_score && !String(d.total_score).includes("/") ? ` / ${d.full_score} 分` : "";
+    const detailPart =
+      Number(d.correct_count || 0) + Number(d.wrong_count || 0) > 0
+        ? `判对 ${d.correct_count} 题 · 判错 ${d.wrong_count} 题`
+        : `共 ${d.total_questions} 题`;
+    scoreBar.innerHTML = `
+      <div>
+        <div class="hw-score-value">成绩：${escapeHtml(d.total_score)}${escapeHtml(fullPart)}</div>
+        <div class="hw-score-meta">${escapeHtml(detailPart)}（批阅结果已同步至自建题库）</div>
+      </div>
+      <span class="chip chip-ok">已出分</span>
+    `;
+    scoreBar.classList.remove("hidden");
+  } else {
+    scoreBar.classList.add("hidden");
+    scoreBar.innerHTML = "";
+  }
+
   if (d.page_kind === "dowork") {
     banner.className = "banner banner-ok";
     const randHint = d.random_options ? " · 已自动适配学习通选项乱序（下方按页面实际顺序展示）" : "";
-    banner.textContent = `实时读取自学习通草稿：当前仅暂存未提交（已暂存 ${d.answered_count}/${d.total_questions} 题${randHint}），核对无误后可在学习通 App / 网页提交。`;
+    banner.textContent = `实时读取自学习通草稿：当前仅暂存未提交（已暂存 ${d.answered_count}/${d.total_questions} 题${randHint}）。核对无误后可点击下方「确认提交作业并查看分数」。`;
   } else if (d.page_kind === "view") {
     banner.className = "banner banner-warn";
-    banner.textContent = `只读查看页面（已完成或已截止${d.total_score ? ` · 得分 ${d.total_score}` : ""}，共 ${d.total_questions} 题）。`;
+    banner.textContent = `只读批阅/查看页面（已完成或已截止${d.total_score ? ` · 得分 ${d.total_score}` : ""}，共 ${d.total_questions} 题）。`;
   } else {
     banner.className = "banner banner-warn";
     banner.textContent = "未能解析出标准题目结构（可能为非标准活动任务或页面受限）。";
@@ -2426,6 +2469,7 @@ function renderHwDraftModal() {
     <span class="chip chip-neutral">总计 ${d.total_questions} 题</span>
     <span class="chip chip-ok">已作答 ${d.answered_count}</span>
     <span class="chip ${d.unanswered_count > 0 ? "chip-warn" : "chip-neutral"}">未作答 ${d.unanswered_count}</span>
+    ${d.total_score ? `<span class="chip chip-ok">得分 ${escapeHtml(d.total_score)}</span>` : ""}
   `;
 
   const list = (d.questions || []).filter((q) => {
@@ -2464,6 +2508,7 @@ function renderHwDraftModal() {
           : q.correct_answer
           ? `<span class="chip chip-info">参考答案：${escapeHtml(q.correct_answer)}</span>`
           : "";
+      const qScoreChip = q.question_score ? `<span class="chip chip-neutral">${escapeHtml(q.question_score)}</span>` : "";
       const srcChip = q.source_label ? `<span class="chip chip-neutral">${escapeHtml(q.source_label)}</span>` : "";
 
       let bodyHtml = "";
@@ -2505,6 +2550,7 @@ function renderHwDraftModal() {
             <div class="btn-group">
               ${ansChip}
               ${corrChip}
+              ${qScoreChip}
               ${srcChip}
             </div>
           </div>
@@ -2606,6 +2652,58 @@ $("#btn-hw-queue-clear").addEventListener("click", async () => {
   renderHwQueue(data);
 });
 $("#btn-hw-draft-refresh").addEventListener("click", fetchHwDraftDetail);
+$("#btn-hw-draft-submit").addEventListener("click", async () => {
+  if (!hwDraftContext || !hwDraftData) return;
+  const ctx = hwDraftContext;
+  const d = hwDraftData;
+  const unansWarn =
+    Number(d.unanswered_count || 0) > 0 ? `\n注意：还有 ${d.unanswered_count} 题未作答！` : "";
+  const okConfirm = confirm(
+    `确认正式提交《${ctx.title || ctx.work_id}》吗？\n当前已暂存 ${d.answered_count}/${d.total_questions} 题。${unansWarn}\n\n提交前会自动执行防检测核对停顿（约 4~8 秒），提交后不可撤销，并立即返回成绩与逐题对错。`
+  );
+  if (!okConfirm) return;
+
+  const btn = $("#btn-hw-draft-submit");
+  btn.disabled = true;
+  btn.textContent = "防检测校验与提交中（约 5~10 秒）...";
+  try {
+    const { ok, data } = await apiFetch(
+      `/api/homework/sessions/${encodeURIComponent(ctx.session_id)}/submit-draft`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          course_id: ctx.course_id,
+          course_title: ctx.course_title || "",
+          work_id: ctx.work_id,
+          task_url: ctx.task_url,
+          confirm_submit: true,
+        }),
+      }
+    );
+    if (!ok || !data.ok) {
+      showToast(data.error || "提交失败", true);
+      btn.disabled = false;
+      btn.textContent = `确认提交作业并查看分数（已暂存 ${d.answered_count}/${d.total_questions} 题）`;
+      return;
+    }
+    const scoreMsg = data.total_score
+      ? `得分 ${data.total_score}${data.full_score && !String(data.total_score).includes("/") ? ` / ${data.full_score} 分` : ""}`
+      : "已提交（等待教师批阅或暂未显示分数）";
+    showToast(`提交成功！${scoreMsg}`);
+    if (data.detail) {
+      hwDraftData = data.detail;
+      renderHwDraftModal();
+    } else {
+      await fetchHwDraftDetail();
+    }
+    loadHwCourseWorks();
+    loadHwQueue();
+  } catch (err) {
+    showToast(`提交异常：${err.message}`, true);
+    btn.disabled = false;
+    btn.textContent = `确认提交作业并查看分数（已暂存 ${d.answered_count}/${d.total_questions} 题）`;
+  }
+});
 document.querySelectorAll(".hw-draft-filter").forEach((btn) => {
   btn.addEventListener("click", () => {
     hwDraftFilter = btn.dataset.filter || "all";
