@@ -20,6 +20,7 @@ from api.base import _build_isolated_session, fetch_courses_with_cookies
 from api.homework import (
     fetch_and_parse_homework,
     fetch_course_homeworks,
+    is_login_redirect,
     save_or_submit_homework,
     validate_chaoxing_url,
 )
@@ -375,7 +376,7 @@ class HomeworkManager:
         session = _build_isolated_session(cookies)
         resp = session.get(clean_url, timeout=15)
         final_url = str(getattr(resp, "url", "") or clean_url)
-        if "passport2.chaoxing.com" in final_url.lower() or "<title>用户登录" in resp.text:
+        if is_login_redirect(resp):
             expired = (
                 "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'>"
                 "<body style='font-family:sans-serif;padding:32px;color:#d93025;'>"

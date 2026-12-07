@@ -39,19 +39,33 @@ _SCORE_RE = re.compile(r"得分\s*[：:]?\s*(\d+(?:\.\d+)?)\s*分?")
 _FULL_SCORE_RE = re.compile(r"[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[)）]")
 _UNGRADED_RE = re.compile(r"(?:待批阅|未批阅|待教师批阅)")
 _REDO_URL_RE = re.compile(
-    r"""['"]((?:https?:)?//mooc1\.chaoxing\.com)?(/mooc-ans/work/doHomeWorkNew\?[^'"]*(?:isredo|redo)[^'"]*)['"]""",
+    r"""['"]((?:https?:)?//mooc\d*(?:-\d+|-ans|-api)?\.(?:chaoxing|xuexitong)\.com)?(/mooc-ans/work/doHomeWorkNew\?[^'"]*(?:isredo|redo)[^'"]*)['"]""",
     re.I,
 )
 
 
-def extract_redo_url(html_content: str) -> Optional[str]:
-    """从测验/批阅页 HTML 中提取超星重做入口 URL。"""
+def extract_redo_url(html_content: str, base_url: str = "") -> Optional[str]:
+    """从测验/批阅页 HTML 中提取超星重做入口 URL（兼容 chaoxing.com / xuexitong.com）。"""
     if not html_content:
         return None
     m = _REDO_URL_RE.search(html_content)
     if not m:
         return None
-    return "https://mooc1.chaoxing.com" + _html.unescape(m.group(2))
+    raw_origin = (m.group(1) or "").strip()
+    path = _html.unescape(m.group(2))
+    if raw_origin:
+        if raw_origin.startswith("//"):
+            raw_origin = "https:" + raw_origin
+        return raw_origin.rstrip("/") + path
+    origin = "https://mooc1.chaoxing.com"
+    if base_url:
+        try:
+            from api.homework import origin_of_chaoxing_url
+
+            origin = origin_of_chaoxing_url(base_url, fallback=origin)
+        except Exception:
+            pass
+    return origin + path
 
 
 def _block_id(block) -> str:

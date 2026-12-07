@@ -899,7 +899,7 @@ class InstanceManager:
             raise ValueError(f"学习通返回异常状态码: HTTP {resp.status_code}")
 
         final_url = str(getattr(resp, "url", "")).lower()
-        if "passport2.chaoxing.com" in final_url or "<title>用户登录" in resp.text:
+        if "passport2.chaoxing.com" in final_url or "passport2.xuexitong.com" in final_url or "<title>用户登录" in resp.text:
             raise ValueError("该任务的 Cookie 已过期，请先点击卡片「登录」重新扫码")
 
         catalog = decode_course_catalog(resp.text)
@@ -1084,7 +1084,7 @@ class InstanceManager:
             timeout=12,
         )
         final_url = str(getattr(resp, "url", ""))
-        if "passport2.chaoxing.com" in final_url.lower() or "<title>用户登录" in resp.text:
+        if "passport2.chaoxing.com" in final_url.lower() or "passport2.xuexitong.com" in final_url.lower() or "<title>用户登录" in resp.text:
             expired_html = (
                 "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'>"
                 "<body style='font-family:sans-serif;padding:32px;color:#d93025;'>"

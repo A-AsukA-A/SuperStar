@@ -541,10 +541,13 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
     
     # 处理所有问题
     questions = []
-    for div_tag in soup.find("form").find_all("div", class_="singleQuesId"):
-        question = _process_question(div_tag, font_decoder)
-        if question:
-            questions.append(question)
+    random_options = str(form_data.get("randomOptions") or "").strip().lower() == "true"
+    form_tag = soup.find("form")
+    if form_tag:
+        for div_tag in form_tag.find_all("div", class_="singleQuesId"):
+            question = _process_question(div_tag, font_decoder, random_options=random_options)
+            if question:
+                questions.append(question)
     
     # 更新表单数据
     form_data["questions"] = questions
@@ -570,7 +573,62 @@ def _extract_form_data(soup: BeautifulSoup) -> Dict[str, Any]:
     return form_data
 
 
-def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
+_OPTION_LETTER_RE = re.compile(r"^[A-H]$")
+_OPTION_PREFIX_RE = re.compile(r"^[A-Za-z]\s*[.、:：)?）]\s*")
+_ARIA_OPTION_LETTER_RE = re.compile(r"^([A-Ha-h])(?:\s*[.、:：)?）]|\s+)")
+
+
+def _extract_explicit_option_letter(li) -> str:
+    """从 span.num_option[data] / span[data] / input[value] 提取服务端真实选项字母（A-H）。"""
+    span = li.find("span", class_="num_option") or li.find("span", attrs={"data": True})
+    if span and span.get("data"):
+        cand = str(span.get("data")).strip().upper()
+        if _OPTION_LETTER_RE.fullmatch(cand):
+            return cand
+    inp = li.find("input")
+    if inp and inp.get("value"):
+        cand = str(inp.get("value")).strip().upper()
+        if _OPTION_LETTER_RE.fullmatch(cand):
+            return cand
+    return ""
+
+
+def _extract_aria_option_letter(li) -> str:
+    """从 li[aria-label] 开头提取候选选项字母（A-H）。"""
+    aria = str(li.get("aria-label") or "").strip()
+    if not aria:
+        return ""
+    m = _ARIA_OPTION_LETTER_RE.match(aria)
+    if m:
+        cand = m.group(1).upper()
+        if _OPTION_LETTER_RE.fullmatch(cand):
+            return cand
+    return ""
+
+
+def _extract_option_body(li, fallback_text: str, font_decoder=None) -> str:
+    """提取不含页面展示序号（如 span.num_option）的纯选项正文，避免乱序时展示字母污染正文。"""
+    body_el = li.find("div", class_="answer_p") or li.find("a", class_="after")
+    if body_el is None and (li.find("span", class_="num_option") or li.find("i")):
+        body_el = li.find("a")
+    if body_el is not None:
+        body = _extract_choices(body_el, font_decoder)
+        if body:
+            return body
+
+    text = str(fallback_text or "").strip()
+    span = li.find("span", class_="num_option")
+    if span is not None:
+        disp = span.get_text("", strip=True)
+        if disp and re.fullmatch(r"[A-Za-z]", disp) and text.upper().startswith(disp.upper()):
+            stripped = re.sub(r"^\s*[.、:：)?）]?\s*", "", text[len(disp):]).strip()
+            if stripped:
+                return stripped
+    stripped = _OPTION_PREFIX_RE.sub("", text, count=1).strip()
+    return stripped or text
+
+
+def _process_question(div_tag, font_decoder=None, random_options: bool = False) -> Dict[str, Any]:
     """处理单个问题"""
     # 提取问题ID和题目类型
     question_id = div_tag.attrs.get("data", "")
@@ -583,15 +641,42 @@ def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
     
     # 解析题目和选项
     q_title = _extract_title(title_div, font_decoder)
-    q_options = []
+    raw_items: List[Tuple[Any, str, str, str]] = []
     if q_type not in ("shortanswer", "completion"):
         for li in options_list:
             _text = _extract_choices(li, font_decoder)
             if not _text:
                 continue
+            explicit_letter = _extract_explicit_option_letter(li) if q_type in ("single", "multiple") else ""
+            aria_letter = _extract_aria_option_letter(li) if q_type in ("single", "multiple") else ""
+            raw_items.append((li, _text, explicit_letter, aria_letter))
+
+    option_letters: List[str] = []
+    is_shuffled = False
+    if q_type in ("single", "multiple") and raw_items:
+        explicit_list = [it[2] for it in raw_items]
+        aria_list = [it[3] for it in raw_items]
+        if all(explicit_list) and len(set(explicit_list)) == len(explicit_list):
+            option_letters = explicit_list
+        elif len(raw_items) >= 2 and all(aria_list) and len(set(aria_list)) == len(aria_list):
+            option_letters = aria_list
+        else:
+            option_letters = [chr(65 + i) for i in range(len(raw_items))]
+        expected_seq = [chr(65 + i) for i in range(len(raw_items))]
+        is_shuffled = option_letters != expected_seq
+
+    q_options: List[str] = []
+    if q_type in ("single", "multiple") and raw_items and (is_shuffled or random_options):
+        # 选项乱序（学习通 randomOptions）：按服务端真实提交字母规范化并排序，
+        # 确保 AI 答题、本地 SQLite 题库哈希、批阅回写与错题避让全程使用同一字母坐标系
+        for (li, _text, _, _), real_letter in zip(raw_items, option_letters):
+            body = _extract_option_body(li, _text, font_decoder)
+            q_options.append(f"{real_letter}. {body}")
+    else:
+        for idx, (_, _text, _, _) in enumerate(raw_items):
             # 选项没有 A/B/C/D 前缀时按实际有效选项顺序补上，保证字母与页面显示一致
             if not re.match(r'^[A-Za-z]\s*[.、:：)?）]', _text):
-                _text = f"{chr(65 + len(q_options))}. {_text}"
+                _text = f"{chr(65 + idx)}. {_text}"
             q_options.append(_text)
     # 排序选项（此时都已带字母前缀，排序不会打乱顺序）
     q_options.sort()
@@ -601,6 +686,8 @@ def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
         "id": question_id,
         "title": q_title,
         "options": q_options,
+        "option_letters": option_letters,
+        "options_canonicalized": True,
         "type": q_type,
         "answerField": {
             f"answer{question_id}": "",

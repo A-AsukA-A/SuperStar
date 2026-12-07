@@ -23,12 +23,25 @@ from api.decode import FontDecoder, _extract_choices, _extract_title
 from api.logger import logger
 from api.question_bank import normalize_answer
 
+DEFAULT_CHAOXING_ORIGIN = "https://mooc1.chaoxing.com"
+
 ALLOWED_CHAOXING_HOSTS = {
     "mooc1.chaoxing.com",
     "mooc2-ans.chaoxing.com",
     "mooc1-1.chaoxing.com",
     "mooc1-2.chaoxing.com",
+    "mooc1-api.chaoxing.com",
+    "mooc1.xuexitong.com",
+    "mooc2-ans.xuexitong.com",
+    "mooc1-1.xuexitong.com",
+    "mooc1-2.xuexitong.com",
+    "mooc1-api.xuexitong.com",
 }
+
+_ALLOWED_HOST_RE = re.compile(
+    r"^mooc\d*(?:-\d+|-ans|-api)?\.(?:chaoxing|xuexitong)\.com$",
+    re.I,
+)
 
 QTYPE_CODE_MAP = {
     "0": "single",
@@ -49,8 +62,43 @@ QTYPE_NAME_FALLBACK = {
 OBJECTIVE_TYPES = {"single", "multiple", "judgement"}
 
 
+def is_allowed_chaoxing_host(host: str) -> bool:
+    """校验主机名是否属于受信任的学习通作业域名（兼容 chaoxing.com 与 xuexitong.com 节点）。"""
+    clean_host = str(host or "").strip().lower()
+    if not clean_host:
+        return False
+    return clean_host in ALLOWED_CHAOXING_HOSTS or bool(_ALLOWED_HOST_RE.fullmatch(clean_host))
+
+
+def normalize_chaoxing_origin(host_or_url: str) -> str:
+    """将域名或 URL 规范化为受信任的学习通 Origin（如 https://mooc1.xuexitong.com）。"""
+    raw = str(host_or_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    candidate = raw if "://" in raw else f"https://{raw}"
+    parsed = urllib.parse.urlparse(candidate)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("非法的学习通域名协议")
+    host = (parsed.hostname or "").lower()
+    if not is_allowed_chaoxing_host(host):
+        raise ValueError(f"不允许访问非学习通域名: {host}")
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{host}{port}"
+
+
+def origin_of_chaoxing_url(url: str, fallback: str = DEFAULT_CHAOXING_ORIGIN) -> str:
+    """从 URL 中安全提取受信任的学习通 Origin，无法解析或不在白名单时回退到默认域名。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return fallback
+    try:
+        return normalize_chaoxing_origin(raw) or fallback
+    except ValueError:
+        return fallback
+
+
 def validate_chaoxing_url(url: str) -> str:
-    """校验 URL 必须是受信任的 learning/chaoxing 域名，防止 SSRF。"""
+    """校验 URL 必须是受信任的 learning/chaoxing/xuexitong 域名，防止 SSRF。"""
     clean = str(url or "").strip()
     if not clean:
         raise ValueError("缺少作业页面地址")
@@ -58,7 +106,7 @@ def validate_chaoxing_url(url: str) -> str:
     if parsed.scheme not in ("http", "https"):
         raise ValueError("非法的作业地址协议")
     host = (parsed.hostname or "").lower()
-    if host not in ALLOWED_CHAOXING_HOSTS:
+    if not is_allowed_chaoxing_host(host):
         raise ValueError(f"不允许访问非学习通域名: {host}")
     return clean
 
@@ -71,9 +119,16 @@ def _strip_html_tags(text: str) -> str:
     return _clean_text(re.sub(r"<[^>]+>", " ", str(text or "")))
 
 
-def _is_login_redirect(resp: requests.Response) -> bool:
+def is_login_redirect(resp: requests.Response) -> bool:
     final_url = str(getattr(resp, "url", "") or "").lower()
-    return "passport2.chaoxing.com" in final_url or "<title>用户登录" in (resp.text or "")
+    return (
+        "passport2.chaoxing.com" in final_url
+        or "passport2.xuexitong.com" in final_url
+        or "<title>用户登录" in (getattr(resp, "text", "") or "")
+    )
+
+
+_is_login_redirect = is_login_redirect
 
 
 def fetch_course_work_enc(
@@ -81,10 +136,13 @@ def fetch_course_work_enc(
     course_id: str,
     clazz_id: str,
     cpi: str,
+    *,
+    host: str = "",
 ) -> tuple[str, str]:
-    """进入课程外层壳页提取 workEnc 与 Referer URL。"""
+    """进入课程外层壳页提取 workEnc 与 Referer URL（支持自适应机构/学习通域名）。"""
+    entry_origin = normalize_chaoxing_origin(host) if host else DEFAULT_CHAOXING_ORIGIN
     resp = session.get(
-        "https://mooc1.chaoxing.com/visit/stucoursemiddle",
+        f"{entry_origin}/visit/stucoursemiddle",
         params={
             "courseid": str(course_id),
             "clazzid": str(clazz_id),
@@ -151,7 +209,7 @@ def parse_homework_list_html(html_text: str, base_url: str) -> list[dict[str, An
         work_id = (qs.get("workId") or qs.get("workid") or [""])[0]
         answer_id = (qs.get("answerId") or qs.get("answerid") or ["0"])[0]
         host = (parsed_u.hostname or "").lower()
-        is_standard = bool(task_url and host in ALLOWED_CHAOXING_HOSTS and "/work/" in parsed_u.path)
+        is_standard = bool(task_url and is_allowed_chaoxing_host(host) and "/work/" in parsed_u.path)
 
         if any(k in status_text for k in ("未交", "未提交", "重做")):
             status_code = "unsubmitted"
@@ -191,11 +249,15 @@ def fetch_course_homeworks(
     course_id: str,
     clazz_id: str,
     cpi: str,
+    *,
+    host: str = "",
 ) -> list[dict[str, Any]]:
-    """拉取指定课程下的独立作业列表（纯只读 GET）。"""
-    work_enc, referer = fetch_course_work_enc(session, course_id, clazz_id, cpi)
+    """拉取指定课程下的独立作业列表（纯只读 GET，自动适配 chaoxing.com / xuexitong.com 作业域名）。"""
+    work_enc, referer = fetch_course_work_enc(session, course_id, clazz_id, cpi, host=host)
+    list_origin = normalize_chaoxing_origin(host) if host else origin_of_chaoxing_url(referer)
+    list_url = f"{list_origin}/mooc2/work/list"
     resp = session.get(
-        "https://mooc1.chaoxing.com/mooc2/work/list",
+        list_url,
         params={
             "courseId": str(course_id),
             "classId": str(clazz_id),
@@ -210,7 +272,7 @@ def fetch_course_homeworks(
         raise ValueError("当前账号 Cookie 已过期，请重新扫码登录")
     if resp.status_code != 200:
         raise ValueError(f"拉取课程作业列表失败（HTTP {resp.status_code}）")
-    return parse_homework_list_html(resp.text, str(getattr(resp, "url", "") or "https://mooc1.chaoxing.com/mooc2/work/list"))
+    return parse_homework_list_html(resp.text, str(getattr(resp, "url", "") or list_url))
 
 
 def _map_submit_to_display(
@@ -572,7 +634,7 @@ def build_homework_submit_payload(
 
     py_flag = "" if submit else "1"
     ver = max(1, int(version or 1))
-    action_url = urllib.parse.urljoin(parsed["final_url"], parsed["form_action"])
+    action_url = validate_chaoxing_url(urllib.parse.urljoin(parsed["final_url"], parsed["form_action"]))
     sep = "&" if "?" in action_url else "?"
     query_parts = []
     if not submit:
@@ -624,9 +686,10 @@ def save_or_submit_homework(
     version: int = 1,
 ) -> dict[str, Any]:
     """执行独立作业暂存草稿（默认 submit=False）或正式提交（submit=True）。"""
+    origin = origin_of_chaoxing_url(parsed.get("final_url", ""))
     common_headers = {
         "Referer": parsed["final_url"],
-        "Origin": "https://mooc1.chaoxing.com",
+        "Origin": origin,
         "X-Requested-With": "XMLHttpRequest",
         "Accept": "application/json, text/javascript, */*; q=0.01",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
@@ -639,7 +702,7 @@ def save_or_submit_homework(
         fields = parsed.get("form_fields") or {}
         try:
             vr = session.get(
-                "https://mooc1.chaoxing.com/mooc-ans/work/validate",
+                f"{origin}/mooc-ans/work/validate",
                 params={
                     "courseId": fields.get("courseId", ""),
                     "classId": fields.get("classId", ""),

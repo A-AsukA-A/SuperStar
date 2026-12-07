@@ -8,6 +8,7 @@ from difflib import SequenceMatcher
 from enum import Enum, IntEnum
 from hashlib import md5
 from typing import Any, Literal, Optional, Self
+from urllib.parse import urlparse
 
 import requests
 from loguru import logger
@@ -789,7 +790,7 @@ class Chaoxing:
             resp = session.get(work_url, params=work_params, timeout=15)
             if resp.status_code != 200:
                 return default_stats, None
-            redo_url = extract_redo_url(resp.text)
+            redo_url = extract_redo_url(resp.text, base_url=str(getattr(resp, "url", "") or work_url))
             review = parse_review_html(resp.text)
             bank = self.tiku._get_bank() if hasattr(self.tiku, "_get_bank") else None
             if bank is None:
@@ -1061,7 +1062,7 @@ class Chaoxing:
             if getattr(self, "force_redo", False) and _r.status_code == 200:
                 _q_check = decode_questions_info(_r.text)
                 if not _q_check.get("questions"):
-                    _found_redo = extract_redo_url(_r.text)
+                    _found_redo = extract_redo_url(_r.text, base_url=str(getattr(_r, "url", "") or _url))
                     if _found_redo:
                         logger.info("检测到重做测验入口，正在进入作答页面...")
                         _r = _session.get(_found_redo)
@@ -1204,6 +1205,25 @@ class Chaoxing:
                         logger.info(f"成功获取到答案：{answer}")
                         q[f'answerSource{q["id"]}'] = "cover"
                         found_answers += 1
+                # 选项乱序映射兼容（学习通 randomOptions）：
+                # 若 decode 阶段已按服务端真实字母规范化（options_canonicalized=True），
+                # 题库/AI/错题避让/批阅回写已统一在真实字母坐标系，此处不再重复翻译；
+                # 若上游/外部传入未规范化的页面顺序选项，则在此将展示字母映射回服务端真实字母。
+                _opt_map = q.get("option_letters")
+                if _opt_map and answer and q["type"] in ("single", "multiple"):
+                    if q.get("options_canonicalized"):
+                        if _opt_map != [chr(65 + i) for i in range(len(_opt_map))]:
+                            logger.debug(f"题目 {q['id']} 已启用乱序选项规范化映射: {_opt_map}")
+                    else:
+                        _translated = "".join(
+                            str(_opt_map[ord(_ch) - 65]).upper()
+                            for _ch in str(answer).upper()
+                            if "A" <= _ch <= "H"
+                            and (ord(_ch) - 65) < len(_opt_map)
+                            and re.fullmatch(r"[A-H]", str(_opt_map[ord(_ch) - 65]).upper())
+                        )
+                        if _translated:
+                            answer = "".join(sorted(set(_translated))) if q["type"] == "multiple" else _translated
                 # 填充答案
                 q["answerField"][f'answer{q["id"]}'] = answer
                 logger.info(f'{q["title"]} 填写答案为 {answer}')
@@ -1251,11 +1271,23 @@ class Chaoxing:
                     status_text=submit_action,
                 )
 
+            _submit_origin = "https://mooc1.chaoxing.com"
+            try:
+                from api.homework import origin_of_chaoxing_url
+
+                _submit_origin = origin_of_chaoxing_url(
+                    str(getattr(final_resp, "url", "") or ""),
+                    fallback=_submit_origin,
+                )
+            except Exception:
+                pass
+            _submit_host = urlparse(_submit_origin).netloc or "mooc1.chaoxing.com"
+
             res = _session.post(
-                "https://mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNew",
+                f"{_submit_origin}/mooc-ans/work/addStudentWorkNew",
                 data=questions,
                 headers={
-                    "Host": "mooc1.chaoxing.com",
+                    "Host": _submit_host,
                     "sec-ch-ua-platform": '"Windows"',
                     "X-Requested-With": "XMLHttpRequest",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0",
@@ -1263,7 +1295,7 @@ class Chaoxing:
                     "sec-ch-ua": '"Microsoft Edge";v="129", "Not=A?Brand";v="8", "Chromium";v="129"',
                     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                     "sec-ch-ua-mobile": "?0",
-                    "Origin": "https://mooc1.chaoxing.com",
+                    "Origin": _submit_origin,
                     "Sec-Fetch-Site": "same-origin",
                     "Sec-Fetch-Mode": "cors",
                     "Sec-Fetch-Dest": "empty",
